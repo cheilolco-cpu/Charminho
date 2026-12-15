@@ -1,0 +1,944 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Brechó Gestão</title>
+  <meta name="description" content="Lançamento rápido com foto e legenda, estoque de roupas, acessórios e brinquedos, clientes e fechamento diário." />
+  <meta name="theme-color" content="#C26D53" />
+
+  <!-- PWA Android & iOS -->
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Brechó App" />
+  <link rel="apple-touch-icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAflBMVEXCbVP69/JPc18AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC+C4HuAAAAIHRSTlP///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOaMvrwAAAPGSURBVHja7ZtRkuMgDAUl3//QW7s7mdgYIyT0ZFGl9zUpJ6Q7TgABQ1SpVCqVSqVSqVQqlUqlUqlUKhW3cJuN0XfS4JnsTZ/WgbXZHD+VAtvzbeT4yVb4X4XjlL34/xkcTXbC/5vjeMuAQfxRBjj+EAN25m9+zbvwfwS+PWqQgDgoafljDabH00mBa1N4Ad1kYMKhO6rB+RE/mJBbYJuIaQywAvZppPhd+hhABR7w5+bKM78FsACrqDRPPnWngdMJQ9kyMSDkG4vlF/5OIb5/55pKCK89TeM+D3KXwDL/kQ2/UXjm56Bx2FHhyv/zOHMJ3DTV8v8fEfJWAW1jd/7/Y3LiIubSYI8ftezlVYSdDR75/Q3YM+16XIff22B14VNakEOvnXot2V6eNub3NPBdb/48WeLnYH5tiyK/mwFmrX+C38sAslNxWUbECtjwhWc1y6BQAy2+sv+nVwWMP5f7MjRQYB7fsqIuvhgpYB2p+9sAKAFLhWjhh90CbXmo4Z+6hxgB+yyvGb9Ub4Xg5zX+mbYAAp78cmvuAgs1zsP8Z9xifn6kwaA19uMXmnUVAPEPG4bspnrzs3avZI2f3flBBoH8rNlFNwpA+UcGTgJgfpY/OZ8jBSj+gYGrAI4fIODTgc7yM7kbwOZvWoN1Abf5v2039kUBDf/zLVgW8Kh/5xcoefT5mQTMOwVKfm7Ok3gLsFZAy9+8kZsAXT8YHP/jLVgT+D7QCRj4uXkrgggQjh8icP8bx//0YTkIsFLAxn9+h3cFrPw3AXLqhe7tY/i5/8l5L6rg+Ln/43NfFYLxP3xh3dflYPwP3yGK/A6t8Xe/Q4CVRRg/U6fLAKztwvhHMyPXxekI/rY+cNreGAk48yMFKIJ/XUB3C9z5QbvET5cA/KBt7v41BH+kAIQfdVKicw3DH2eA4o8SgPHzWicq7p7D+Rl2WuV8FcqPOjB0uorlh514+r2anV8yAPMjT/3twj8UQPNjj+7uwh9UP+L4o+pHHL9cP1JufrF+NO7gh+FL9aP5DEIY/7h+XDgFEkQv1I8Lxxjj+If1o7sBoQ1u/aerAoEy7P8dDQgu0B2/yEmBgBHGXw8FwkaYP9CqAsEjzX9owYEiojg/rFSgoKjO385KUFyM/7+ZA15RP87NpuiF2M5PZor6/J6mh4gzAHQtcXdNWT9qT/VEGKgHqckTPbFxmCe8/KPPXP9GK7zWp+7On7t+jDJ4f2zeHD9z/YhWSDbL25s+a/0IkaD02Ro+V/1YqVQqlUqlUKpVKpVKpVCqVtPkD4lY1A0EFKcoAAAAASUVORK5CYII=" />
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAflBMVEXCbVP69/JPc18AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC+C4HuAAAAIHRSTlP///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOaMvrwAAAPGSURBVHja7ZtRkuMgDAUl3//QW7s7mdgYIyT0ZFGl9zUpJ6Q7TgABQ1SpVCqVSqVSqVQqlUqlUqlUKhW3cJuN0XfS4JnsTZ/WgbXZHD+VAtvzbeT4yVb4X4XjlL34/xkcTXbC/5vjeMuAQfxRBjj+EAN25m9+zbvwfwS+PWqQgDgoafljDabH00mBa1N4Ad1kYMKhO6rB+RE/mJBbYJuIaQywAvZppPhd+hhABR7w5+bKM78FsACrqDRPPnWngdMJQ9kyMSDkG4vlF/5OIb5/55pKCK89TeM+D3KXwDL/kQ2/UXjm56Bx2FHhyv/zOHMJ3DTV8v8fEfJWAW1jd/7/Y3LiIubSYI8ftezlVYSdDR75/Q3YM+16XIff22B14VNakEOvnXot2V6eNub3NPBdb/48WeLnYH5tiyK/mwFmrX+C38sAslNxWUbECtjwhWc1y6BQAy2+sv+nVwWMP5f7MjRQYB7fsqIuvhgpYB2p+9sAKAFLhWjhh90CbXmo4Z+6hxgB+yyvGb9Ub4Xg5zX+mbYAAp78cmvuAgs1zsP8Z9xifn6kwaA19uMXmnUVAPEPG4bspnrzs3avZI2f3flBBoH8rNlFNwpA+UcGTgJgfpY/OZ8jBSj+gYGrAI4fIODTgc7yM7kbwOZvWoN1Abf5v2039kUBDf/zLVgW8Kh/5xcoefT5mQTMOwVKfm7Ok3gLsFZAy9+8kZsAXT8YHP/jLVgT+D7QCRj4uXkrgggQjh8icP8bx//0YTkIsFLAxn9+h3cFrPw3AXLqhe7tY/i5/8l5L6rg+Ln/43NfFYLxP3xh3dflYPwP3yGK/A6t8Xe/Q4CVRRg/U6fLAKztwvhHMyPXxekI/rY+cNreGAk48yMFKIJ/XUB3C9z5QbvET5cA/KBt7v41BH+kAIQfdVKicw3DH2eA4o8SgPHzWicq7p7D+Rl2WuV8FcqPOjB0uorlh514+r2anV8yAPMjT/3twj8UQPNjj+7uwh9UP+L4o+pHHL9cP1JufrF+NO7gh+FL9aP5DEIY/7h+XDgFEkQv1I8Lxxjj+If1o7sBoQ1u/aerAoEy7P8dDQgu0B2/yEmBgBHGXw8FwkaYP9CqAsEjzX9owYEiojg/rFSgoKjO385KUFyM/7+ZA15RP87NpuiF2M5PZor6/J6mh4gzAHQtcXdNWT9qT/VEGKgHqckTPbFxmCe8/KPPXP9GK7zWp+7On7t+jDJ4f2zeHD9z/YhWSDbL25s+a/0IkaD02Ro+V/1YqVQqlUqlUKpVKpVKpVCqVtPkD4lY1A0EFKcoAAAAASUVORK5CYII=" />
+
+  <script>
+    try {
+      if (localStorage.getItem('brecho_dark_mode') === '1') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    } catch (e) {}
+  </script>
+  <style>
+    :root {
+      --bg: #FAF7F2;
+      --surface: #FFFFFF;
+      --surface-soft: #F3EDE4;
+      --border: #E6DDD1;
+      --text: #2D2A26;
+      --text-muted: #6E665D;
+      --primary: #C26D53;
+      --primary-dark: #A6563E;
+      --primary-soft: #F9ECE7;
+      --sage: #4F735F;
+      --sage-dark: #3D5B4A;
+      --sage-soft: #EBF3EE;
+      --amber: #B4751E;
+      --amber-soft: #FBF3E4;
+      --danger: #C54B4B;
+      --danger-soft: #FCECEC;
+      --blue: #3C6E91;
+      --blue-soft: #EAF2F8;
+      --purple: #6E548C;
+      --purple-soft: #F2ECF8;
+      --radius: 16px;
+      --radius-sm: 10px;
+      --shadow: 0 2px 10px rgba(45, 42, 38, 0.06);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-top: env(safe-area-inset-top, 0px);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding-bottom: calc(88px + var(--safe-bottom));
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(250, 247, 242, 0.95);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(11px + var(--safe-top)) 16px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .topbar h1 {
+      margin: 0;
+      font-size: 1.1rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 14px 16px 20px;
+    }
+
+    .backup-banner {
+      background: var(--amber-soft);
+      border: 1px solid #EBD3A7;
+      color: #6B4510;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.84rem;
+    }
+
+    .backup-banner-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 11px 15px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease;
+      font-family: inherit;
+      text-decoration: none;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-dark); }
+    .btn-sage { background: var(--sage); color: #fff; }
+    .btn-sage:hover { background: var(--sage-dark); }
+    .btn-blue { background: var(--blue); color: #fff; }
+    .btn-secondary {
+      background: var(--surface-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-danger { background: var(--danger-soft); color: var(--danger); }
+    .btn-amber { background: var(--amber); color: #fff; }
+    .btn-sm { padding: 7px 11px; font-size: 0.82rem; }
+    .btn-xs { padding: 5px 9px; font-size: 0.76rem; border-radius: 8px; }
+    .btn-icon {
+      width: 38px;
+      height: 38px;
+      padding: 0;
+      border-radius: 10px;
+      background: var(--surface-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-block { width: 100%; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+      box-shadow: var(--shadow);
+      margin-bottom: 14px;
+    }
+
+    .card-title {
+      margin: 0 0 12px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .search-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .chips {
+      display: flex;
+      gap: 7px;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 12px;
+      scrollbar-width: none;
+    }
+    .chips::-webkit-scrollbar { display: none; }
+
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .status-pill {
+      display: inline-block;
+      font-size: 0.71rem;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--text-muted);
+    }
+    .status-pill.disponivel,
+    .status-pill.ok { background: var(--sage-soft); color: var(--sage); }
+    .status-pill.reservado,
+    .status-pill.low { background: var(--amber-soft); color: var(--amber); }
+    .status-pill.vendido,
+    .status-pill.blue { background: var(--blue-soft); color: var(--blue); }
+    .status-pill.arquivado,
+    .status-pill.out { background: var(--danger-soft); color: var(--danger); }
+    .status-pill.cat { background: var(--primary-soft); color: var(--primary-dark); }
+    .status-pill.aud { background: var(--purple-soft); color: var(--purple); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .kpi-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 8px;
+      text-align: center;
+    }
+    .kpi-val {
+      font-size: 1.02rem;
+      font-weight: 800;
+      color: var(--primary-dark);
+      word-break: break-word;
+    }
+    .kpi-val.sage { color: var(--sage); }
+    .kpi-val.danger { color: var(--danger); }
+    .kpi-val.blue { color: var(--blue); }
+    .kpi-lbl {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Launch Camera & Photos */
+    .camera-hero {
+      background: var(--surface-soft);
+      border: 1.5px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    .camera-buttons {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .launch-photos-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .launch-photo-thumb {
+      position: relative;
+      aspect-ratio: 1 / 1;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .launch-photo-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .launch-photo-remove {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      border: none;
+      background: rgba(30, 26, 22, 0.78);
+      color: #fff;
+      font-size: 0.75rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .price-big-input {
+      font-size: 1.35rem !important;
+      font-weight: 800 !important;
+      color: var(--sage-dark) !important;
+      background: var(--surface) !important;
+    }
+
+    /* Stock & Client Cards */
+    .item-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      margin-bottom: 11px;
+      box-shadow: var(--shadow);
+    }
+    .item-card-top {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .item-thumb {
+      width: 76px;
+      height: 76px;
+      border-radius: 12px;
+      background: var(--surface-soft);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.7rem;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .item-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .client-avatar {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: var(--primary-soft);
+      color: var(--primary-dark);
+      font-weight: 800;
+      font-size: 1.05rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      border: 1px solid #EBD4CC;
+    }
+    .item-body {
+      flex: 1;
+      min-width: 0;
+    }
+    .item-code {
+      font-size: 0.74rem;
+      font-weight: 800;
+      color: var(--primary-dark);
+      background: var(--primary-soft);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .item-name {
+      font-weight: 700;
+      font-size: 0.96rem;
+      margin: 0;
+      word-break: break-word;
+    }
+    .item-price {
+      font-size: 1.05rem;
+      font-weight: 800;
+      color: var(--sage-dark);
+      white-space: nowrap;
+    }
+    .item-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .item-note {
+      font-size: 0.79rem;
+      color: var(--text-muted);
+      margin-top: 5px;
+    }
+    .item-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* Forms */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 440px) {
+      .form-grid.stack-xs {
+        grid-template-columns: 1fr;
+      }
+    }
+    .form-group {
+      margin-bottom: 11px;
+      min-width: 0;
+    }
+    .form-group.full { grid-column: 1 / -1; }
+    label {
+      display: block;
+      font-size: 0.79rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+    input, select, textarea {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      font-family: inherit;
+      font-size: 16px;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 9px 11px;
+      outline: none;
+    }
+    input[type="date"],
+    input[type="month"] {
+      -webkit-appearance: none;
+      appearance: none;
+      display: block;
+      min-height: 41px;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--primary);
+      background: #fff;
+    }
+    textarea {
+      min-height: 92px;
+      resize: vertical;
+    }
+
+    .subtabs {
+      display: flex;
+      gap: 5px;
+      overflow-x: auto;
+      padding: 4px;
+      background: var(--surface-soft);
+      border-radius: 12px;
+      margin-bottom: 14px;
+      scrollbar-width: none;
+    }
+    .subtabs::-webkit-scrollbar { display: none; }
+    .subtab {
+      flex: 1;
+      min-width: fit-content;
+      padding: 8px 11px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 0.83rem;
+      font-weight: 600;
+      border-radius: 9px;
+      cursor: pointer;
+      white-space: nowrap;
+      font-family: inherit;
+    }
+    .subtab.active {
+      background: var(--surface);
+      color: var(--primary-dark);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    }
+
+    .list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .list-row:last-child { border-bottom: none; }
+    .list-info { min-width: 0; flex: 1; }
+    .list-title { font-weight: 600; font-size: 0.9rem; }
+    .list-sub { font-size: 0.78rem; color: var(--text-muted); }
+    .list-right {
+      text-align: right;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Bottom Nav (4 abas diretas para o brechó) */
+    .bottom-nav {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-around;
+      padding: 7px 4px calc(7px + var(--safe-bottom));
+    }
+    .nav-btn {
+      flex: 1;
+      max-width: 115px;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 4px 2px;
+      font-family: inherit;
+    }
+    .nav-btn.active { color: var(--primary); }
+    .nav-btn svg { width: 20px; height: 20px; }
+
+    /* Modal & Zoom Lightbox */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(30, 26, 22, 0.72);
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+    }
+    .modal-box {
+      background: var(--surface);
+      border-radius: var(--radius);
+      width: 100%;
+      max-width: 540px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    .zoom-stage {
+      overflow: auto;
+      max-height: 72vh;
+      border-radius: 12px;
+      background: var(--surface-soft);
+      padding: 6px;
+      text-align: center;
+    }
+    .zoom-img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 10px;
+      transition: width 0.16s ease;
+      display: inline-block;
+    }
+    .zoom-img.zoomed {
+      max-width: none;
+      width: 185%;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: calc(82px + var(--safe-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--text);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      z-index: 80;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.2);
+      white-space: nowrap;
+      max-width: 92vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #181614;
+      --surface: #23201D;
+      --surface-soft: #2D2925;
+      --border: #3E3832;
+      --text: #F2ECE4;
+      --text-muted: #A99F94;
+      --primary: #D88267;
+      --primary-dark: #E8967C;
+      --primary-soft: #382722;
+      --sage: #5E8A71;
+      --sage-dark: #75A88B;
+      --sage-soft: #1F2E26;
+      --amber: #DDA044;
+      --amber-soft: #332919;
+      --danger: #E06C6C;
+      --danger-soft: #382121;
+      --blue: #6AA3CC;
+      --blue-soft: #1D2B36;
+      --purple: #A78BC7;
+      --purple-soft: #2C2336;
+      --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+    }
+    html[data-theme="dark"] .topbar { background: rgba(24, 22, 20, 0.94); }
+    html[data-theme="dark"] input:focus,
+    html[data-theme="dark"] select:focus,
+    html[data-theme="dark"] textarea:focus { background: #2B2724; }
+    html[data-theme="dark"] .backup-banner { background: #332919; border-color: #5C4624; color: #F0D2A2; }
+    html[data-theme="dark"] .client-avatar { border-color: #523931; }
+
+    .empty-state {
+      text-align: center;
+      padding: 32px 16px;
+      color: var(--text-muted);
+    }
+    .empty-state h3 { margin: 8px 0 6px; color: var(--text); }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 id="topTitle">Lançamento</h1>
+    </div>
+    <div style="display:flex; align-items:center; gap:6px;">
+      <button id="btnThemeToggle" type="button" class="btn btn-icon" style="width:34px;height:34px;font-size:0.95rem;" aria-label="Alternar tema">🌙</button>
+      <button id="btnTopAction" class="btn btn-primary btn-sm hidden">+ Novo</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="backupBanner" class="backup-banner hidden">
+      <span id="backupBannerText">Faça um backup dos seus dados para não perder nada.</span>
+      <div class="backup-banner-actions">
+        <button id="btnBannerBackup" class="btn btn-amber btn-xs">Backup</button>
+        <button id="btnBannerDismiss" class="btn btn-secondary btn-xs">✕</button>
+      </div>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- ABA 1: LANÇAMENTO RÁPIDO (CÂMERA + DADOS + REDES -> ESTOQUE)     -->
+    <!-- ================================================================ -->
+    <section id="viewLaunch">
+      <div class="card">
+        <div class="card-title">
+          <span>📸 Novo Item do Brechó</span>
+          <span class="item-code" id="launchNextCode">#0001</span>
+        </div>
+
+        <div class="camera-hero">
+          <div class="camera-buttons">
+            <label for="launchCameraInput" class="btn btn-primary" style="margin:0;">📷 Tirar Foto</label>
+            <label for="launchGalleryInput" class="btn btn-secondary" style="margin:0;">🖼️ Galeria</label>
+          </div>
+          <input id="launchCameraInput" type="file" accept="image/*" capture="environment" class="hidden" />
+          <input id="launchGalleryInput" type="file" accept="image/*" multiple class="hidden" />
+          <div class="item-sub">Você pode anexar várias fotos (frente, costas e detalhes com zoom).</div>
+          <div id="launchPhotosStrip" class="launch-photos-strip"></div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="launchPrice">Valor de venda (R$) *</label>
+            <input id="launchPrice" type="number" step="0.50" min="0" placeholder="0,00" class="price-big-input" />
+          </div>
+          <div class="form-group">
+            <label for="launchSize">Tamanho / Faixa</label>
+            <select id="launchSize">
+              <option value="P">P</option>
+              <option value="M" selected>M</option>
+              <option value="G">G</option>
+              <option value="GG">GG</option>
+              <option value="XG">XG</option>
+              <option value="34">34</option>
+              <option value="36">36</option>
+              <option value="38">38</option>
+              <option value="40">40</option>
+              <option value="42">42</option>
+              <option value="44">44</option>
+              <option value="46">46</option>
+              <option value="48">48</option>
+              <option value="Único">Único</option>
+              <option value="Infantil">Infantil</option>
+              <option value="Bebê">Bebê</option>
+            </select>
+          </div>
+
+          <div class="form-group full">
+            <label for="launchName">Nome do produto *</label>
+            <input id="launchName" type="text" placeholder="Ex: Calça Jeans Mom, Bolsa Couro, Jogo Blocos..." />
+          </div>
+
+          <div class="form-group">
+            <label for="launchCategory">Classificação</label>
+            <select id="launchCategory">
+              <option value="Roupas">Roupas</option>
+              <option value="Acessórios">Acessórios</option>
+              <option value="Brinquedos">Brinquedos</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="launchAudience">Público / Faixa</label>
+            <select id="launchAudience">
+              <option value="Feminino">Feminino</option>
+              <option value="Masculino">Masculino</option>
+              <option value="Unissex">Unissex</option>
+              <option value="Infantil">Infantil</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="launchCondition">Estado</label>
+            <select id="launchCondition">
+              <option value="Seminovo">Seminovo</option>
+              <option value="Novo com tag">Novo com tag</option>
+              <option value="Bom estado">Bom estado</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="launchQty">Quantidade</label>
+            <input id="launchQty" type="number" min="1" step="1" value="1" />
+          </div>
+
+          <div class="form-group full">
+            <label for="launchDetails">Detalhes / Observação para legenda (opcional)</label>
+            <input id="launchDetails" type="text" placeholder="Ex: algodão encorpado, sem avarias, marca..." />
+          </div>
+
+          <div class="form-group full">
+            <label for="launchCost">Custo de compra / garimpo (R$ — opcional)</label>
+            <input id="launchCost" type="number" step="0.50" min="0" placeholder="Para calcular lucro na venda" />
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-bottom:12px;">
+          <label for="launchCaptionPreview">Legenda pronta para WhatsApp / Status / Instagram</label>
+          <textarea id="launchCaptionPreview" style="min-height:86px;"></textarea>
+        </div>
+
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="btnLaunchShareAndStock" type="button" class="btn btn-sage" style="flex:2; min-width:190px;">🚀 Enviar p/ Redes e Estocar</button>
+          <button id="btnLaunchOnlyStock" type="button" class="btn btn-primary" style="flex:1; min-width:120px;">📦 Só Estocar</button>
+          <button id="btnLaunchClear" type="button" class="btn btn-secondary btn-sm">Limpar</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Lançados Hoje</span>
+          <span class="item-sub" id="launchTodayCount">0 itens</span>
+        </div>
+        <div id="launchTodayList"></div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- ABA 2: ESTOQUE (ROUPAS, ACESSÓRIOS, BRINQUEDOS + BAIXA RÁPIDA)   -->
+    <!-- ================================================================ -->
+    <section id="viewStock" class="hidden">
+      <div class="kpi-grid" id="stockKpis"></div>
+
+      <div class="search-row">
+        <input type="search" id="stockSearchInput" placeholder="Buscar por código (#0001), nome, tamanho ou detalhe..." />
+      </div>
+
+      <div class="chips" id="stockCategoryChips"></div>
+      <div class="chips" id="stockStatusChips" style="margin-top:-4px;"></div>
+
+      <div id="stockList"></div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- ABA 3: CLIENTES (HISTÓRICO, COMPRAS EM ABERTO E CRÉDITO)        -->
+    <!-- ================================================================ -->
+    <section id="viewClients" class="hidden">
+      <div class="kpi-grid" id="clientsKpis"></div>
+
+      <div class="search-row">
+        <input type="search" id="clientSearchInput" placeholder="Buscar cliente por nome ou WhatsApp..." />
+      </div>
+
+      <div id="clientsList"></div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- ABA 4: FINANCEIRO (FECHAMENTO DO DIA, EXTRATO & AJUSTES/BACKUP) -->
+    <!-- ================================================================ -->
+    <section id="viewFinance" class="hidden">
+      <div class="subtabs" id="financeSubTabs">
+        <button class="subtab active" data-fintab="day">📋 Fechamento</button>
+        <button class="subtab" data-fintab="ledger">💳 Extrato</button>
+        <button class="subtab" data-fintab="settings">⚙️ Ajustes &amp; Backup</button>
+      </div>
+
+      <!-- Fechamento do Dia / Período -->
+      <div id="subviewFinDay">
+        <div class="card" style="padding:12px;">
+          <div class="form-grid stack-xs" style="margin-bottom:8px;">
+            <div class="form-group" style="margin-bottom:0;">
+              <label for="finDayDate">Data de referência</label>
+              <input id="finDayDate" type="date" />
+            </div>
+            <div class="form-group" style="margin-bottom:0; display:flex; align-items:flex-end; gap:6px;">
+              <button id="btnFinToday" type="button" class="btn btn-secondary btn-sm" style="flex:1;">Hoje</button>
+              <button id="btnCopyDayReport" type="button" class="btn btn-sage btn-sm" style="flex:1;">📋 Copiar Resumo</button>
+            </div>
+          </div>
+          <div class="item-sub" id="finDaySummaryText"></div>
+        </div>
+
+        <div class="kpi-grid" id="finDayKpis"></div>
+
+        <div class="card">
+          <div class="card-title">Por Forma de Pagamento</div>
+          <div id="finPaymentBreakdown"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Vendas Registradas na Data</div>
+          <div id="finDaySalesList"></div>
+        </div>
+      </div>
+
+      <!-- Extrato Geral -->
+      <div id="subviewFinLedger" class="hidden">
+        <div class="card">
+          <div class="card-title">
+            <span>Extrato de Movimentações</span>
+            <span class="item-sub" id="finLedgerCount">0 registros</span>
+          </div>
+          <div id="finLedgerList"></div>
+        </div>
+      </div>
+
+      <!-- Ajustes, Categorias & Backup -->
+      <div id="subviewFinSettings" class="hidden">
+        <div class="card">
+          <div class="card-title">Dados do Brechó &amp; Legenda</div>
+          <div class="form-grid">
+            <div class="form-group full">
+              <label for="setStoreName">Nome do brechó</label>
+              <input id="setStoreName" type="text" placeholder="Ex: Brechó da Dona Maria" />
+            </div>
+            <div class="form-group full">
+              <label for="setPixKey">Chave Pix / Contato (opcional)</label>
+              <input id="setPixKey" type="text" placeholder="Ex: (51) 99999-9999 ou Pix" />
+            </div>
+            <div class="form-group full">
+              <label for="setCaptionFooter">Rodapé padrão da legenda (opcional)</label>
+              <textarea id="setCaptionFooter" style="min-height:68px;" placeholder="Ex: Reservas mediante Pix · Retirada combinada"></textarea>
+            </div>
+          </div>
+          <button id="btnSaveSettings" type="button" class="btn btn-primary btn-block">Salvar Configurações</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Backup &amp; Segurança</div>
+          <div id="lastBackupInfo" class="item-sub" style="margin-bottom:10px;"></div>
+          <div style="display:flex; flex-direction:column; gap:8px;">
+            <button id="btnShareBackup" type="button" class="btn btn-sage btn-block">📤 Compartilhar Backup (.json)</button>
+            <button id="btnExportBackup" type="button" class="btn btn-secondary btn-block">⬇ Baixar Backup (.json)</button>
+            <label for="importBackupInput" class="btn btn-secondary btn-block" style="margin:0; text-align:center;">⬆ Restaurar Backup (.json)</label>
+            <input id="importBackupInput" type="file" accept="application/json,.json" class="hidden" />
+            <button id="btnExportCsvSales" type="button" class="btn btn-secondary btn-block">📊 Exportar Vendas (.csv)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Atualização do App</div>
+          <button id="btnForceUpdateApp" type="button" class="btn btn-secondary btn-block">🔄 Atualizar versão (limpar cache sem apagar dados)</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav" id="bottomNav">
+    <button class="nav-btn active" data-nav="launch">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      <span>Lançar</span>
+    </button>
+    <button class="nav-btn" data-nav="stock">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+      <span>Estoque</span>
+    </button>
+    <button class="nav-btn" data-nav="clients">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>Clientes</span>
+    </button>
+    <button class="nav-btn" data-nav="finance">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+      <span>Caixa</span>
+    </button>
+  </nav>
+
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-box" id="modalContent"></div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./app.js?v=1.0"></script>
+</body>
+</html>
