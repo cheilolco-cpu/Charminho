@@ -1,9 +1,89 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '3.0';
+  const APP_VERSION = '3.3';
+  let storagePersisted = null;
+  const _btnLocks = new WeakSet();
+
+  async function withLock(btnOrId, fn) {
+    const btn = typeof btnOrId === 'string' ? document.getElementById(btnOrId) : btnOrId;
+    if (btn && (_btnLocks.has(btn) || btn.disabled)) return;
+    if (btn) { _btnLocks.add(btn); btn.disabled = true; }
+    try {
+      return await fn();
+    } finally {
+      if (btn) { _btnLocks.delete(btn); if (btn.isConnected) btn.disabled = false; }
+    }
+  }
+
+  async function requestPersistentStorage() {
+    try {
+      if (navigator.storage && navigator.storage.persisted) {
+        let p = await navigator.storage.persisted();
+        if (!p && navigator.storage.persist) p = await navigator.storage.persist();
+        storagePersisted = p;
+      }
+    } catch { storagePersisted = false; }
+  }
+
+  // Controle seguro de estoque multi-unidade (qty >= 1)
+  async function consumeStockUnit(stItem, targetStatus, orderRef) {
+    if (!stItem) return;
+    const curQty = Math.max(1, Math.floor(Number(stItem.qty) || 1));
+    if (curQty > 1) {
+      stItem.qty = curQty - 1;
+      stItem.status = 'Disponível';
+      stItem.reservedFor = '';
+      stItem.orderId = '';
+    } else {
+      stItem.qty = 1;
+      stItem.status = targetStatus;
+      if (targetStatus === 'Reservado') {
+        stItem.reservedFor = `${orderRef.clientName || 'Cliente'} (${orderRef.code})`;
+        stItem.orderId = orderRef.id;
+      } else {
+        stItem.reservedFor = '';
+        stItem.orderId = orderRef.id;
+        stItem.soldAt = Date.now();
+      }
+    }
+    stItem.updatedAt = Date.now();
+    await dbPut('items', stItem);
+  }
+
+  async function logCreditMovement({ clientId, type, delta, balanceAfter, description, refId = '' }) {
+    if (!clientId || Math.abs(Number(delta) || 0) < 0.005) return null;
+    const entry = {
+      id: uid(),
+      date: todayISO(),
+      createdAt: Date.now(),
+      clientId,
+      type: type || 'ajuste',
+      delta: Number((Number(delta) || 0).toFixed(2)),
+      balanceAfter: Math.max(0, Number((Number(balanceAfter) || 0).toFixed(2))),
+      description: String(description || 'Movimentação de crédito'),
+      refId
+    };
+    await dbPut('credit_logs', entry);
+    state.creditLogs.unshift(entry);
+    return entry;
+  }
+
+  async function releaseStockUnit(stItem) {
+    if (!stItem) return;
+    if (stItem.status === 'Disponível') {
+      stItem.qty = Math.max(1, Math.floor(Number(stItem.qty) || 1)) + 1;
+    } else {
+      stItem.status = 'Disponível';
+      stItem.qty = Math.max(1, Math.floor(Number(stItem.qty) || 1));
+      stItem.reservedFor = '';
+      stItem.orderId = '';
+    }
+    stItem.updatedAt = Date.now();
+    await dbPut('items', stItem);
+  }
   const DB_NAME = 'brecho_gestao_db';
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
 
   const CATEGORIES = ['Roupas', 'Acessórios', 'Brinquedos'];
   const AUDIENCES = ['Feminino', 'Masculino', 'Unissex', 'Infantil'];
@@ -37,6 +117,8 @@
     items: [],
     orders: [],
     clients: [],
+    purchases: [],
+    creditLogs: [],
     transactions: [],
     settings: { ...DEFAULT_SETTINGS },
     currentView: 'launch',
@@ -71,7 +153,7 @@
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = (e) => {
         const database = e.target.result;
-        ['items', 'orders', 'clients', 'transactions'].forEach((s) => {
+        ['items', 'orders', 'clients', 'purchases', 'credit_logs', 'transactions'].forEach((s) => {
           if (!database.objectStoreNames.contains(s)) database.createObjectStore(s, { keyPath: 'id' });
         });
         if (!database.objectStoreNames.contains('settings')) {
@@ -838,7 +920,7 @@
   }
 
   // Leitor de QR Code com Modo Consulta Rápida e Modo Caixa (PDV)
-  async function openQrScannerModal(initialMode = 'consult') {
+  async function openQrScannerModal(initialMode = 'consult', facingMode = 'environment') {
     stopInAppCamera();
     let scanMode = initialMode; // 'consult' | 'pdv'
     let pdvItems = [];
@@ -848,28 +930,28 @@
     let pdvClientPhone = '';
     let lastReadCode = '';
     let lastReadTime = 0;
-    let consultedItem = null;
+    let torchOn = false;
 
     const hasNativeDetector = typeof window.BarcodeDetector === 'function';
     let detector = null;
     if (hasNativeDetector) {
-      try {
-        detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-      } catch {
-        detector = null;
-      }
+      try { detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch { detector = null; }
     }
 
     const clientOpts = `<option value="">— Cliente avulsa / Digitar abaixo —</option>` +
-      state.clients
+      [...state.clients]
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
         .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`)
         .join('');
 
     openModal(`
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
         <strong>📷 Leitor QR Code</strong>
-        <button id="btnQrClose" type="button" class="btn btn-secondary btn-xs">Fechar</button>
+        <div style="display:flex; gap:5px;">
+          <button id="btnQrTorch" type="button" class="btn btn-secondary btn-xs hidden" title="Ligar/Desligar lanterna">🔦</button>
+          <button id="btnQrFlip" type="button" class="btn btn-secondary btn-xs" title="Alternar câmera">🔄</button>
+          <button id="btnQrClose" type="button" class="btn btn-secondary btn-xs">Fechar</button>
+        </div>
       </div>
 
       <div class="subtabs" id="qrModeTabs" style="margin-bottom:10px;">
@@ -880,7 +962,7 @@
       <div class="cam-stage scanner-stage" id="qrCamStage">
         <video id="qrVideo" class="cam-video" autoplay playsinline muted></video>
         <div id="qrReticle" class="qr-reticle"></div>
-        <div id="qrStatusPill" class="qr-status-pill">${detector ? 'Aponte para o QR Code da etiqueta' : 'Digite o código abaixo ou use Chrome Android p/ câmera QR'}</div>
+        <div id="qrStatusPill" class="qr-status-pill">${detector ? 'Aponte para o QR Code da etiqueta' : 'Leitura por câmera indisponível neste navegador — digite o número abaixo'}</div>
       </div>
 
       <div style="display:flex; gap:6px; margin-bottom:10px;">
@@ -888,14 +970,12 @@
         <button id="btnQrManualGo" type="button" class="btn btn-primary btn-sm">Ler</button>
       </div>
 
-      <!-- Painel Consulta Rápida -->
       <div id="qrConsultPanel" class="${scanMode === 'consult' ? '' : 'hidden'}">
         <div id="qrConsultResult" class="list-sub" style="text-align:center; padding:8px;">
           Aponte para a etiqueta QR de qualquer peça para consultar preço, tamanho, foto e status.
         </div>
       </div>
 
-      <!-- Painel Modo Caixa (PDV) -->
       <div id="qrPdvPanel" class="${scanMode === 'pdv' ? '' : 'hidden'}">
         <div class="form-grid" style="margin-bottom:8px;">
           <div class="form-group" style="margin-bottom:0;">
@@ -925,7 +1005,6 @@
     `);
 
     const renderConsultResult = (item) => {
-      consultedItem = item;
       const box = document.getElementById('qrConsultResult');
       if (!box) return;
       if (!item) {
@@ -933,6 +1012,7 @@
         return;
       }
       const thumb = item.photos && item.photos.length > 0 ? `<img src="${item.photos[0]}" alt="${escapeHtml(item.name)}" />` : getCategoryEmoji(item.category);
+      const qtyBadge = (Number(item.qty) || 1) > 1 ? ` · ×${item.qty}` : '';
       box.innerHTML = `
         <div class="item-card" style="text-align:left; margin:0;">
           <div class="item-card-top">
@@ -943,7 +1023,7 @@
                 <div class="item-price">${formatBRL(item.price)}</div>
               </div>
               <div class="item-meta">
-                <span class="status-pill ${statusSlug(item.status)}">${escapeHtml(item.status)}</span>
+                <span class="status-pill ${statusSlug(item.status)}">${escapeHtml(item.status)}${escapeHtml(qtyBadge)}</span>
                 <span class="status-pill cat">${escapeHtml(item.category)}</span>
                 <span class="status-pill">Tam: ${escapeHtml(item.size)}</span>
                 <span class="status-pill">${escapeHtml(item.condition)}</span>
@@ -954,7 +1034,7 @@
           <div class="item-actions">
             ${item.status === 'Disponível' ? `<button type="button" class="btn btn-blue btn-xs" id="btnQrConsToPdv">🛒 Passar no Caixa</button>` : ''}
             ${item.status === 'Disponível' ? `<button type="button" class="btn btn-primary btn-xs" id="btnQrConsToOrd">🛍️ + Pedido</button>` : ''}
-            <button type="button" class="btn btn-secondary btn-xs" id="btnQrConsTag">🏷️ Etiqueta</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnQrConsTag">🏷️ QR</button>
             <button type="button" class="btn btn-secondary btn-xs" id="btnQrConsEdit">✏️ Editar</button>
           </div>
         </div>
@@ -962,10 +1042,7 @@
       const z = document.getElementById('btnQrConsultZoom');
       if (z && item.photos && item.photos.length > 0) z.onclick = () => openZoomModal(item);
       const bPdv = document.getElementById('btnQrConsToPdv');
-      if (bPdv) bPdv.onclick = () => {
-        switchScanMode('pdv');
-        handleScannedCode(item.code, true);
-      };
+      if (bPdv) bPdv.onclick = () => { switchScanMode('pdv'); handleScannedCode(item.code, true); };
       const bOrd = document.getElementById('btnQrConsToOrd');
       if (bOrd) bOrd.onclick = () => { closeModal(); openQuickAddToOrderModal(item); };
       document.getElementById('btnQrConsTag').onclick = () => { closeModal(); openTagsPreviewModal([item]); };
@@ -984,7 +1061,7 @@
         listEl.innerHTML = '<div class="list-sub">Bipe as etiquetas QR para adicionar peças à venda...</div>';
         return;
       }
-      listEl.innerHTML = pdvItems.map((it) => `
+      listEl.innerHTML = pdvItems.map((it, idx) => `
         <div class="order-item-line">
           <div style="min-width:0; flex:1;">
             <span class="item-code">${escapeHtml(it.code)}</span>
@@ -993,14 +1070,14 @@
           </div>
           <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
             <strong>${formatBRL(it.price)}</strong>
-            <button type="button" class="btn btn-danger btn-xs" style="padding:2px 6px;" data-pdv-rm="${escapeHtml(it.id)}">✕</button>
+            <button type="button" class="btn btn-danger btn-xs" style="padding:2px 6px;" data-pdv-rm-idx="${idx}">✕</button>
           </div>
         </div>
       `).join('');
 
-      listEl.querySelectorAll('[data-pdv-rm]').forEach((btn) => {
+      listEl.querySelectorAll('[data-pdv-rm-idx]').forEach((btn) => {
         btn.onclick = () => {
-          pdvItems = pdvItems.filter((x) => x.id !== btn.dataset.pdvRm);
+          pdvItems.splice(Number(btn.dataset.pdvRmIdx), 1);
           renderPdvCart();
         };
       });
@@ -1008,10 +1085,7 @@
 
     const flashReticle = () => {
       const ret = document.getElementById('qrReticle');
-      if (ret) {
-        ret.classList.add('hit');
-        setTimeout(() => ret.classList.remove('hit'), 260);
-      }
+      if (ret) { ret.classList.add('hit'); setTimeout(() => ret.classList.remove('hit'), 260); }
     };
 
     const handleScannedCode = (rawVal, bypassCooldown = false) => {
@@ -1039,17 +1113,24 @@
         if (pill) pill.textContent = `✓ Lido: ${item.code} · ${formatBRL(item.price)}`;
         renderConsultResult(item);
       } else {
-        // Modo PDV
         if (item.status === 'Vendido') {
           playBeep('error');
           if (pill) pill.textContent = `⚠️ ${item.code} já está VENDIDO!`;
           showToast(`${item.code} já foi vendido!`);
           return;
         }
-        if (pdvItems.some((x) => x.id === item.id)) {
+        if (item.status === 'Reservado') {
           playBeep('error');
-          if (pill) pill.textContent = `⚠️ ${item.code} já está na sacola`;
-          showToast(`${item.code} já está na lista.`);
+          if (pill) pill.textContent = `⚠️ ${item.code} está RESERVADO em outra sacola`;
+          showToast(`${item.code} está reservado (${item.reservedFor || 'outra sacola'}).`);
+          return;
+        }
+        const maxQty = Math.max(1, Math.floor(Number(item.qty) || 1));
+        const alreadyInCart = pdvItems.filter((x) => x.id === item.id).length;
+        if (alreadyInCart >= maxQty) {
+          playBeep('error');
+          if (pill) pill.textContent = maxQty > 1 ? `⚠️ Todas as ${maxQty} un. de ${item.code} já estão na sacola` : `⚠️ ${item.code} já está na sacola`;
+          showToast(maxQty > 1 ? `Limite de estoque (${maxQty} un.) de ${item.code} atingido.` : `${item.code} já está na lista.`);
           return;
         }
         playBeep('ok');
@@ -1062,51 +1143,14 @@
 
     const switchScanMode = (m) => {
       scanMode = m;
-      document.querySelectorAll('#qrModeTabs [data-qrmode]').forEach((b) =>
-        b.classList.toggle('active', b.dataset.qrmode === scanMode)
-      );
+      document.querySelectorAll('#qrModeTabs [data-qrmode]').forEach((b) => b.classList.toggle('active', b.dataset.qrmode === scanMode));
       document.getElementById('qrConsultPanel').classList.toggle('hidden', scanMode !== 'consult');
       document.getElementById('qrPdvPanel').classList.toggle('hidden', scanMode !== 'pdv');
     };
 
-    const buildPdvOrderObject = async () => {
-      if (pdvItems.length === 0) {
-        showToast('Bipe ou adicione pelo menos 1 peça primeiro.');
-        return null;
-      }
-      const cliName = document.getElementById('pdvClientNameInp').value.trim() || pdvClientName || 'Cliente Caixa';
-      const ordNum = Number(state.settings.nextOrderNumber) || 1;
-      const ordCode = formatOrderCode(ordNum);
-      const newOrder = {
-        id: uid(),
-        code: ordCode,
-        clientId: pdvClientId || '',
-        clientName: cliName,
-        clientPhone: pdvClientPhone || '',
-        status: 'Aberto',
-        items: [],
-        discount: pdvDiscount,
-        paidAmount: 0,
-        creditUsed: 0,
-        payments: [],
-        paymentMethod: 'Pix',
-        notes: 'Lançado no Modo Caixa (PDV QR)',
-        createdAt: Date.now(),
-        createdDate: todayISO(),
-        finalizedAt: null,
-        updatedAt: Date.now()
-      };
-      state.orders.unshift(newOrder);
-      state.settings.nextOrderNumber = ordNum + 1;
-      await dbPut('settings', state.settings);
-      await addItemsToOrder(newOrder, pdvItems);
-      return newOrder;
-    };
-
     document.getElementById('btnQrClose').onclick = closeModal;
-    document.querySelectorAll('#qrModeTabs [data-qrmode]').forEach((btn) => {
-      btn.onclick = () => switchScanMode(btn.dataset.qrmode);
-    });
+    document.getElementById('btnQrFlip').onclick = () => openQrScannerModal(scanMode, facingMode === 'environment' ? 'user' : 'environment');
+    document.querySelectorAll('#qrModeTabs [data-qrmode]').forEach((btn) => { btn.onclick = () => switchScanMode(btn.dataset.qrmode); });
 
     const manualInp = document.getElementById('qrManualCode');
     document.getElementById('btnQrManualGo').onclick = () => {
@@ -1116,10 +1160,7 @@
       manualInp.value = '';
     };
     manualInp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        document.getElementById('btnQrManualGo').click();
-      }
+      if (e.key === 'Enter') { e.preventDefault(); document.getElementById('btnQrManualGo').click(); }
     });
 
     document.getElementById('pdvClientSel').onchange = (e) => {
@@ -1137,26 +1178,50 @@
       renderPdvCart();
     };
 
-    document.getElementById('btnPdvSaveOpen').onclick = async () => {
-      const ord = await buildPdvOrderObject();
-      if (!ord) return;
+    document.getElementById('btnPdvSaveOpen').onclick = () => withLock('btnPdvSaveOpen', async () => {
+      if (pdvItems.length === 0) return showToast('Bipe ou adicione pelo menos 1 peça primeiro.');
+      const cliName = document.getElementById('pdvClientNameInp').value.trim() || pdvClientName || 'Cliente Caixa';
+      const ordNum = Number(state.settings.nextOrderNumber) || 1;
+      const ordCode = formatOrderCode(ordNum);
+      const newOrder = {
+        id: uid(), code: ordCode, clientId: pdvClientId || '', clientName: cliName, clientPhone: pdvClientPhone || '',
+        status: 'Aberto', items: [], discount: pdvDiscount, paidAmount: 0, creditUsed: 0, payments: [],
+        paymentMethod: 'Pix', notes: 'Lançado no Modo Caixa (PDV QR)',
+        createdAt: Date.now(), createdDate: todayISO(), finalizedAt: null, updatedAt: Date.now()
+      };
+      state.orders.unshift(newOrder);
+      state.settings.nextOrderNumber = ordNum + 1;
+      await dbPut('settings', state.settings);
+      await addItemsToOrder(newOrder, pdvItems);
       closeModal();
       switchView('orders');
-      showToast(`Sacola ${ord.code} salva com ${ord.items.length} peça(s)!`);
-    };
+      showToast(`Sacola ${ordCode} salva com ${newOrder.items.length} peça(s)!`);
+    });
 
-    document.getElementById('btnPdvCheckout').onclick = async () => {
-      const ord = await buildPdvOrderObject();
-      if (!ord) return;
+    // No Fechar Venda pelo PDV, cria pedido temporário que só baixa estoque ao confirmar no Checkout
+    document.getElementById('btnPdvCheckout').onclick = () => {
+      if (pdvItems.length === 0) return showToast('Bipe ou adicione pelo menos 1 peça primeiro.');
+      const cliName = document.getElementById('pdvClientNameInp').value.trim() || pdvClientName || 'Cliente Caixa';
+      const tempOrder = {
+        id: uid(), isTempDirectSale: true,
+        code: formatOrderCode(Number(state.settings.nextOrderNumber) || 1),
+        clientId: pdvClientId || '', clientName: cliName, clientPhone: pdvClientPhone || '',
+        status: 'Aberto',
+        items: pdvItems.map((st) => ({
+          lineId: uid(), itemId: st.id, code: st.code, name: st.name, size: st.size,
+          category: st.category, price: Number(st.price) || 0, cost: Number(st.cost) || 0, returned: false
+        })),
+        discount: pdvDiscount, paidAmount: 0, creditUsed: 0, payments: [], paymentMethod: 'Pix',
+        notes: 'Venda PDV QR', createdAt: Date.now(), createdDate: todayISO(), updatedAt: Date.now()
+      };
       closeModal();
-      openCheckoutModal(ord);
+      openCheckoutModal(tempOrder);
     };
 
-    // Inicia câmera traseira para leitura QR
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
         });
         activeCameraStream = stream;
@@ -1164,6 +1229,26 @@
         if (!video) { stopInAppCamera(); return; }
         video.srcObject = stream;
         await video.play().catch(() => {});
+
+        // Ativa botão de lanterna se o aparelho suportar
+        const track = stream.getVideoTracks()[0];
+        if (track && typeof track.getCapabilities === 'function') {
+          const caps = track.getCapabilities();
+          if (caps && caps.torch) {
+            const btnTorch = document.getElementById('btnQrTorch');
+            if (btnTorch) {
+              btnTorch.classList.remove('hidden');
+              btnTorch.onclick = async () => {
+                torchOn = !torchOn;
+                try {
+                  await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+                  btnTorch.classList.toggle('btn-amber', torchOn);
+                  btnTorch.classList.toggle('btn-secondary', !torchOn);
+                } catch { showToast('Lanterna indisponível neste aparelho.'); }
+              };
+            }
+          }
+        }
 
         if (detector) {
           let busy = false;
@@ -1796,9 +1881,9 @@
 
 
   // =========================================================================
-  // 6. RECIBO DE VENDA 58MM (PAGAMENTO MISTO, VALE-TROCA, SALDO & PIX)
+  // 6. RECIBO DE VENDA 58MM (LAYOUT ESTRUTURADO — VALORES À DIREITA)
   // =========================================================================
-  function wrapThermalLine(text, width = 32) {
+  function wrapThermalLine(text, width = 28) {
     const words = String(text || '').split(/\s+/).filter(Boolean);
     if (words.length === 0) return [''];
     const lines = [];
@@ -1812,102 +1897,554 @@
     return lines;
   }
 
-  function centerThermal(text, width = 32) {
+  function centerThermal(text, width = 28) {
     const s = String(text || '').trim();
     if (s.length >= width) return s.slice(0, width);
     return ' '.repeat(Math.floor((width - s.length) / 2)) + s;
   }
 
-  function lrThermal(left, right, width = 32) {
+  function lrThermal(left, right, width = 28) {
     const l = String(left || ''), r = String(right || '');
     const sp = width - l.length - r.length;
     if (sp >= 1) return l + ' '.repeat(sp) + r;
     return l.slice(0, Math.max(4, width - r.length - 1)) + ' ' + r;
   }
 
-  function buildReceipt58Lines(order, emittedAtTs = Date.now()) {
-    const W = 32, sep = '-'.repeat(W), eq = '='.repeat(W);
+  function getThermal58PrintCss() {
+    return `
+      @page { size: 58mm auto; margin: 1.5mm 2mm; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0 auto; padding: 1.5mm 0.5mm; width: 100%; max-width: 48mm;
+        font-family: Arial, Helvetica, sans-serif; font-size: 9pt; line-height: 1.3;
+        color: #000; background: #fff; font-variant-numeric: tabular-nums;
+      }
+      .r58-head { text-align: center; padding-bottom: 2mm; border-bottom: 0.45mm solid #000; }
+      .r58-logo { display: block; max-width: 30mm; max-height: 16mm; object-fit: contain; margin: 0 auto 1.5mm; }
+      .r58-store { font-size: 11pt; font-weight: 900; text-transform: uppercase; letter-spacing: 0.3px; line-height: 1.15; }
+      .r58-contact { font-size: 7.5pt; margin-top: 0.8mm; word-break: break-word; }
+      .r58-title {
+        text-align: center; font-size: 8.5pt; font-weight: 800; letter-spacing: 0.5px; text-transform: uppercase;
+        padding: 1.2mm 1mm; margin: 2mm 0; border-top: 0.35mm dashed #000; border-bottom: 0.35mm dashed #000;
+      }
+      .r58-meta { font-size: 8pt; margin-bottom: 2mm; }
+      .r58-meta-row { display: flex; justify-content: space-between; align-items: baseline; gap: 2mm; margin-bottom: 0.6mm; }
+      .r58-meta-lbl { flex-shrink: 0; }
+      .r58-meta-val { font-weight: 700; text-align: right; word-break: break-word; }
+      .r58-sec-head {
+        display: flex; justify-content: space-between; font-size: 7.8pt; font-weight: 800;
+        text-transform: uppercase; padding: 1mm 0; border-top: 0.4mm solid #000; border-bottom: 0.35mm dashed #000;
+        margin-bottom: 1mm;
+      }
+      .r58-item {
+        display: flex; justify-content: space-between; align-items: flex-start; gap: 2mm;
+        padding: 1.2mm 0; border-bottom: 0.25mm dotted #555;
+      }
+      .r58-item:last-child { border-bottom: none; }
+      .r58-item-l { flex: 1; min-width: 0; }
+      .r58-item-name { font-weight: 700; font-size: 8.5pt; line-height: 1.2; word-break: break-word; }
+      .r58-item-sub { font-size: 7.5pt; margin-top: 0.4mm; }
+      .r58-item-r { flex-shrink: 0; font-weight: 800; font-size: 8.5pt; text-align: right; white-space: nowrap; }
+      .r58-hr { border: none; border-top: 0.35mm dashed #000; margin: 2mm 0; }
+      .r58-hr-solid { border: none; border-top: 0.45mm solid #000; margin: 2mm 0; }
+      .r58-row { display: flex; justify-content: space-between; align-items: baseline; gap: 2mm; padding: 0.5mm 0; font-size: 8.5pt; }
+      .r58-row-r { font-weight: 700; text-align: right; white-space: nowrap; flex-shrink: 0; }
+      .r58-total-row {
+        display: flex; justify-content: space-between; align-items: baseline; gap: 2mm;
+        padding: 1.5mm 0 1mm; font-size: 10.5pt; font-weight: 900; border-top: 0.45mm solid #000; margin-top: 1mm;
+      }
+      .r58-due-box {
+        display: flex; justify-content: space-between; align-items: baseline; gap: 2mm;
+        padding: 1.5mm 2mm; margin: 1.5mm 0 1mm; border: 0.45mm solid #000; border-radius: 1mm;
+        font-size: 10pt; font-weight: 900;
+      }
+      .r58-badge {
+        text-align: center; font-size: 8pt; font-weight: 800; letter-spacing: 0.4px;
+        padding: 1.2mm 1.5mm; margin: 1.8mm 0; text-transform: uppercase;
+      }
+      .r58-badge.paid { border: 0.45mm solid #000; }
+      .r58-badge.pending { border: 0.35mm dashed #000; }
+      .r58-pix-box { border: 0.35mm dashed #000; border-radius: 1mm; padding: 1.5mm; margin-top: 1.5mm; text-align: center; }
+      .r58-pix-lbl { font-size: 7.2pt; font-weight: 800; text-transform: uppercase; }
+      .r58-pix-val { font-family: "Courier New", monospace; font-size: 8.2pt; font-weight: 700; word-break: break-all; margin-top: 0.6mm; }
+      .r58-footer { text-align: center; font-size: 8pt; margin-top: 2.2mm; padding-top: 1.6mm; border-top: 0.35mm dashed #000; }
+    `;
+  }
+
+  function printStructured58Window(title, bodyHtml) {
+    const win = window.open('', '_blank', 'width=340,height=660');
+    if (!win) { showToast('Permita pop-ups para imprimir ou use Enviar Imagem.'); return; }
+    win.document.write(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8" /><title>${escapeHtml(title)}</title><style>${getThermal58PrintCss()}</style></head><body>${bodyHtml}<script>window.onload=function(){setTimeout(function(){window.print();},180);};</script></body></html>`);
+    win.document.close();
+  }
+
+  // Constrói modelo estruturado do Recibo de Venda / Resumo do Pedido (usado em HTML, Impressão e PNG)
+  function buildOrderReceiptModel(order, emittedAtTs = Date.now()) {
     const t = getOrderTotals(order);
-    const storeName = (state.settings.storeName || 'Brechó Charminho').trim().toUpperCase();
+    const storeName = (state.settings.storeName || 'Brechó Charminho').trim();
     const storeContact = (state.settings.storeContact || '').trim();
+    const logo = state.settings.storeLogo || '';
     const pixKey = (state.settings.pixKey || '').trim();
-    const footer = (state.settings.captionFooter || 'Obrigada pela preferencia!').trim();
-
-    const lines = [];
-    wrapThermalLine(storeName, W).forEach((ln) => lines.push(centerThermal(ln, W)));
-    if (storeContact) wrapThermalLine(storeContact, W).forEach((ln) => lines.push(centerThermal(ln, W)));
-    lines.push(eq);
-    lines.push(centerThermal(order.status === 'Finalizado' ? 'RECIBO DE VENDA' : 'RESUMO DO PEDIDO', W));
-    lines.push(sep);
-    lines.push(`Pedido: ${order.code}`);
-    lines.push(`Emissao: ${formatFullDateTimeBR(emittedAtTs)}`);
-    wrapThermalLine(`Cliente: ${order.clientName || 'Cliente'}`, W).forEach((ln) => lines.push(ln));
-    if (order.clientPhone) lines.push(`Fone: ${order.clientPhone}`);
-    lines.push(sep);
-    lines.push(lrThermal('ITEM', 'VALOR', W));
-    lines.push(sep);
-
+    const footer = (state.settings.captionFooter || 'Obrigada pela preferência!').trim();
+    const linkedCli = order.clientId ? state.clients.find((c) => c.id === order.clientId) : null;
     const activeItems = (order.items || []).filter((it) => !it.returned);
-    if (activeItems.length === 0) {
-      lines.push('(Nenhum item ativo)');
-    } else {
-      activeItems.forEach((it) => {
-        wrapThermalLine(`${it.code} ${it.name}`, W).forEach((ln) => lines.push(ln));
-        lines.push(lrThermal(`  Tam: ${it.size || '-'}`, formatBRL(it.price), W));
-      });
-    }
-
     const returnedItems = (order.items || []).filter((it) => it.returned);
-    if (returnedItems.length > 0) {
-      lines.push(sep);
-      lines.push('ITENS DEVOLVIDOS/TROCA:');
-      returnedItems.forEach((it) => {
-        wrapThermalLine(`- ${it.code} ${it.name}`, W).forEach((ln) => lines.push(ln));
-      });
-    }
 
-    lines.push(sep);
-    lines.push(lrThermal('Qtd pecas:', `${t.count}`, W));
+    const metaRows = [
+      { label: 'Pedido', value: order.code },
+      { label: 'Emissão', value: formatFullDateTimeBR(emittedAtTs) },
+      { label: 'Cliente', value: order.clientName || 'Cliente' }
+    ];
+    if (order.clientPhone) metaRows.push({ label: 'WhatsApp', value: order.clientPhone });
+
+    const summaryRows = [
+      { label: 'Qtd. peças', value: String(t.count) }
+    ];
     if (t.discount > 0.01) {
-      lines.push(lrThermal('Subtotal:', formatBRL(t.subtotal), W));
-      lines.push(lrThermal('Desconto:', `-${formatBRL(t.discount)}`, W));
+      summaryRows.push({ label: 'Subtotal', value: formatBRL(t.subtotal) });
+      summaryRows.push({ label: 'Desconto', value: `-${formatBRL(t.discount)}` });
     }
-    lines.push(lrThermal('VALOR TOTAL:', formatBRL(t.total), W));
 
+    const postTotalRows = [];
     if (t.creditUsed > 0.01) {
-      lines.push(lrThermal('Vale-Troca:', `-${formatBRL(t.creditUsed)}`, W));
+      postTotalRows.push({ label: 'Crédito abatido', value: `-${formatBRL(t.creditUsed)}`, bold: true });
+      const diff = Math.max(0, Number((t.total - t.creditUsed).toFixed(2)));
+      if (diff > 0.01) postTotalRows.push({ label: 'Diferença', value: formatBRL(diff) });
     }
 
+    const paymentRows = [];
     if (Array.isArray(order.payments) && order.payments.length > 0) {
-      lines.push(sep);
-      lines.push('PAGAMENTOS:');
-      order.payments.forEach((p) => {
-        lines.push(lrThermal(`  ${p.method}:`, formatBRL(p.amount), W));
+      order.payments.forEach((p) => paymentRows.push({ label: p.method, value: formatBRL(p.amount) }));
+    } else if (t.isPaid && t.creditUsed < t.total - 0.01) {
+      paymentRows.push({ label: order.paymentMethod || 'Pix', value: formatBRL(t.paidAmount) });
+    }
+
+    let alreadyPaidRow = null;
+    if (!t.isPaid && t.paidAmount > 0.01) {
+      if (t.creditUsed <= 0.01) alreadyPaidRow = { label: 'Já pago', value: formatBRL(t.paidAmount) };
+      else if (t.paidAmount > t.creditUsed + 0.01) alreadyPaidRow = { label: 'Pago + crédito', value: formatBRL(t.paidAmount) };
+    }
+
+    return {
+      storeName,
+      storeContact,
+      logo,
+      title: order.status === 'Finalizado' ? 'RECIBO DE VENDA' : 'RESUMO DO PEDIDO',
+      metaRows,
+      itemsHeader: { left: 'ITEM', right: 'VALOR' },
+      items: activeItems.map((it) => ({
+        title: `${it.code} ${it.name}`,
+        sub: `Tam: ${it.size || '-'}`,
+        value: formatBRL(it.price)
+      })),
+      returnedItems: returnedItems.map((it) => `${it.code} ${it.name}`),
+      summaryRows,
+      totalRow: { label: 'TOTAL', value: formatBRL(t.total) },
+      postTotalRows,
+      paymentRows,
+      isPaid: t.isPaid,
+      alreadyPaidRow,
+      dueBox: !t.isPaid ? { label: 'RESTA PAGAR', value: formatBRL(t.balanceDue) } : null,
+      statusBadge: t.isPaid ? { text: '✓ QUITADO / PAGO', kind: 'paid' } : { text: 'PAGAMENTO PENDENTE', kind: 'pending' },
+      pixKey: !t.isPaid ? pixKey : '',
+      remainingCreditRow: linkedCli && (Number(linkedCli.credit) || 0) > 0.01
+        ? { label: 'Crédito restante na loja', value: formatBRL(linkedCli.credit) }
+        : null,
+      footer
+    };
+  }
+
+  function renderStructuredReceiptHtml(model) {
+    const itemsHtml = model.items.length === 0
+      ? '<div class="r58-item-sub" style="padding:4px 0;">Nenhum item listado.</div>'
+      : model.items.map((it) => `
+          <div class="r58-item">
+            <div class="r58-item-l">
+              <div class="r58-item-name">${escapeHtml(it.title)}</div>
+              ${it.sub ? `<div class="r58-item-sub">${escapeHtml(it.sub)}</div>` : ''}
+            </div>
+            <div class="r58-item-r">${escapeHtml(it.value)}</div>
+          </div>
+        `).join('');
+
+    const retHtml = model.returnedItems && model.returnedItems.length > 0
+      ? `<hr class="r58-hr" /><div class="r58-item-sub" style="font-weight:800;margin-bottom:2px;">ITENS DEVOLVIDOS / TROCA:</div>` +
+        model.returnedItems.map((txt) => `<div class="r58-item-sub">• ${escapeHtml(txt)}</div>`).join('')
+      : '';
+
+    const payHtml = model.paymentRows && model.paymentRows.length > 0
+      ? `<hr class="r58-hr" /><div class="r58-item-sub" style="font-weight:800;margin-bottom:2px;">PAGAMENTOS RECEBIDOS:</div>` +
+        model.paymentRows.map((p) => `<div class="r58-row"><span>${escapeHtml(p.label)}</span><span class="r58-row-r">${escapeHtml(p.value)}</span></div>`).join('')
+      : '';
+
+    return `
+      <div class="r58-head">
+        ${model.logo ? `<img src="${model.logo}" alt="Logo" class="r58-logo" />` : ''}
+        <div class="r58-store">${escapeHtml(model.storeName)}</div>
+        ${model.storeContact ? `<div class="r58-contact">${escapeHtml(model.storeContact)}</div>` : ''}
+      </div>
+
+      <div class="r58-title">${escapeHtml(model.title)}</div>
+
+      <div class="r58-meta">
+        ${model.metaRows.map((r) => `
+          <div class="r58-meta-row">
+            <span class="r58-meta-lbl">${escapeHtml(r.label)}:</span>
+            <span class="r58-meta-val">${escapeHtml(r.value)}</span>
+          </div>
+        `).join('')}
+      </div>
+
+      ${model.itemsHeader ? `
+        <div class="r58-sec-head">
+          <span>${escapeHtml(model.itemsHeader.left)}</span>
+          <span>${escapeHtml(model.itemsHeader.right)}</span>
+        </div>
+        <div>${itemsHtml}</div>
+      ` : ''}
+
+      ${retHtml}
+
+      ${model.summaryRows && model.summaryRows.length > 0 ? `
+        <hr class="r58-hr" />
+        ${model.summaryRows.map((r) => `<div class="r58-row"><span>${escapeHtml(r.label)}</span><span class="r58-row-r">${escapeHtml(r.value)}</span></div>`).join('')}
+      ` : ''}
+
+      ${model.totalRow ? `
+        <div class="r58-total-row">
+          <span>${escapeHtml(model.totalRow.label)}</span>
+          <span class="r58-row-r">${escapeHtml(model.totalRow.value)}</span>
+        </div>
+      ` : ''}
+
+      ${model.postTotalRows && model.postTotalRows.length > 0
+        ? model.postTotalRows.map((r) => `<div class="r58-row" ${r.bold ? 'style="font-weight:800;"' : ''}><span>${escapeHtml(r.label)}</span><span class="r58-row-r">${escapeHtml(r.value)}</span></div>`).join('')
+        : ''}
+
+      ${payHtml}
+
+      ${model.alreadyPaidRow ? `<hr class="r58-hr" /><div class="r58-row"><span>${escapeHtml(model.alreadyPaidRow.label)}</span><span class="r58-row-r">${escapeHtml(model.alreadyPaidRow.value)}</span></div>` : ''}
+
+      ${model.dueBox ? `
+        <div class="r58-due-box">
+          <span>${escapeHtml(model.dueBox.label)}</span>
+          <span class="r58-row-r">${escapeHtml(model.dueBox.value)}</span>
+        </div>
+      ` : ''}
+
+      ${model.statusBadge ? `<div class="r58-badge ${model.statusBadge.kind}">${escapeHtml(model.statusBadge.text)}</div>` : ''}
+
+      ${model.pixKey ? `
+        <div class="r58-pix-box">
+          <div class="r58-pix-lbl">Chave Pix para Pagamento</div>
+          <div class="r58-pix-val">${escapeHtml(model.pixKey)}</div>
+        </div>
+      ` : ''}
+
+      ${model.remainingCreditRow ? `
+        <hr class="r58-hr" />
+        <div class="r58-row" style="font-size:11.5px;">
+          <span>${escapeHtml(model.remainingCreditRow.label)}</span>
+          <span class="r58-row-r">${escapeHtml(model.remainingCreditRow.value)}</span>
+        </div>
+      ` : ''}
+
+      <div class="r58-footer">${escapeHtml(model.footer)}</div>
+    `;
+  }
+
+  // Renderiza o mesmo layout estruturado em PNG nítido (valores sempre alinhados à direita!)
+  async function renderStructuredReceiptToPng(model) {
+    let logoImg = null;
+    if (model.logo) {
+      logoImg = await new Promise((resolve) => {
+        const im = new Image(); im.onload = () => resolve(im); im.onerror = () => resolve(null); im.src = model.logo;
       });
     }
 
-    if (t.isPaid) {
-      lines.push(sep);
-      if (!Array.isArray(order.payments) || order.payments.length === 0) {
-        lines.push(lrThermal('Pagamento:', order.paymentMethod || 'Pix', W));
-        lines.push(lrThermal('Valor pago:', formatBRL(t.paidAmount), W));
+    const W = 460;
+    const padX = 24;
+    const contentW = W - padX * 2;
+    const rightX = W - padX;
+    const measureCanvas = document.createElement('canvas');
+    const mctx = measureCanvas.getContext('2d');
+
+    const wrapCanvasText = (text, maxW, font) => {
+      mctx.font = font;
+      const words = String(text || '').split(/\s+/).filter(Boolean);
+      if (words.length === 0) return [''];
+      const out = [];
+      let line = '';
+      for (const w of words) {
+        const test = line ? `${line} ${w}` : w;
+        if (mctx.measureText(test).width <= maxW || !line) {
+          line = test;
+        } else {
+          out.push(line);
+          line = w;
+        }
       }
-      lines.push(centerThermal('*** QUITADO / PAGO ***', W));
-    } else {
-      lines.push(sep);
-      if (t.paidAmount > 0.01) lines.push(lrThermal('Ja pago/abatido:', formatBRL(t.paidAmount), W));
-      lines.push(lrThermal('RESTA PAGAR:', formatBRL(t.balanceDue), W));
-      lines.push(centerThermal('*** PAGAMENTO PENDENTE ***', W));
-      if (pixKey) {
-        lines.push(sep);
-        lines.push('CHAVE PIX PARA PAGAMENTO:');
-        wrapThermalLine(pixKey, W).forEach((ln) => lines.push(ln));
+      if (line) out.push(line);
+      return out;
+    };
+
+    const ops = [];
+    let y = 26;
+
+    // Logo
+    if (logoImg) {
+      const r = Math.min(180 / logoImg.width, 96 / logoImg.height, 1);
+      const lw = Math.round(logoImg.width * r), lh = Math.round(logoImg.height * r);
+      ops.push({ type: 'img', img: logoImg, x: Math.round((W - lw) / 2), y, w: lw, h: lh });
+      y += lh + 10;
+    }
+
+    // Store name & contact
+    const storeFont = '900 22px Arial, Helvetica, sans-serif';
+    wrapCanvasText(model.storeName.toUpperCase(), contentW, storeFont).forEach((ln) => {
+      ops.push({ type: 'center', text: ln, y, font: storeFont, color: '#111' });
+      y += 26;
+    });
+    if (model.storeContact) {
+      const cFont = '600 15px Arial, Helvetica, sans-serif';
+      wrapCanvasText(model.storeContact, contentW, cFont).forEach((ln) => {
+        ops.push({ type: 'center', text: ln, y, font: cFont, color: '#444' });
+        y += 19;
+      });
+    }
+    y += 6;
+    ops.push({ type: 'hr', y, solid: true });
+    y += 12;
+
+    // Title banner
+    ops.push({ type: 'box', x: padX, y: y - 4, w: contentW, h: 32, fill: '#F5F1E8', dashed: true });
+    ops.push({ type: 'center', text: model.title, y: y + 4, font: '800 17px Arial, Helvetica, sans-serif', color: '#111' });
+    y += 40;
+
+    // Meta rows
+    const metaFont = '600 16px Arial, Helvetica, sans-serif';
+    const metaBold = '700 16px Arial, Helvetica, sans-serif';
+    model.metaRows.forEach((r) => {
+      ops.push({ type: 'lr', left: `${r.label}:`, right: r.value, y, lFont: metaFont, rFont: metaBold, lColor: '#444', rColor: '#111' });
+      y += 22;
+    });
+    y += 6;
+
+    // Items table
+    if (model.itemsHeader) {
+      ops.push({ type: 'hr', y, solid: true });
+      y += 10;
+      ops.push({ type: 'lr', left: model.itemsHeader.left, right: model.itemsHeader.right, y, lFont: '800 15px Arial, Helvetica, sans-serif', rFont: '800 15px Arial, Helvetica, sans-serif', lColor: '#111', rColor: '#111' });
+      y += 22;
+      ops.push({ type: 'hr', y, solid: false });
+      y += 10;
+
+      if (model.items.length === 0) {
+        ops.push({ type: 'left', text: 'Nenhum item listado.', y, font: '600 15px Arial, Helvetica, sans-serif', color: '#555' });
+        y += 22;
+      } else {
+        const nameFont = '700 17px Arial, Helvetica, sans-serif';
+        const priceFont = '800 17px Arial, Helvetica, sans-serif';
+        const subFont = '600 14px Arial, Helvetica, sans-serif';
+        model.items.forEach((it, idx) => {
+          mctx.font = priceFont;
+          const pw = mctx.measureText(it.value).width;
+          const maxLeftW = Math.max(120, contentW - pw - 16);
+          const nameLines = wrapCanvasText(it.title, maxLeftW, nameFont);
+          // Draw first line + right-aligned price on same baseline!
+          ops.push({ type: 'lr', left: nameLines[0], right: it.value, y, lFont: nameFont, rFont: priceFont, lColor: '#111', rColor: '#111' });
+          y += 21;
+          for (let k = 1; k < nameLines.length; k++) {
+            ops.push({ type: 'left', text: nameLines[k], y, font: nameFont, color: '#111' });
+            y += 20;
+          }
+          if (it.sub) {
+            ops.push({ type: 'left', text: it.sub, y, font: subFont, color: '#555' });
+            y += 18;
+          }
+          y += 4;
+          if (idx < model.items.length - 1) {
+            ops.push({ type: 'hr', y, solid: false, light: true });
+            y += 8;
+          }
+        });
       }
     }
 
+    if (model.returnedItems && model.returnedItems.length > 0) {
+      y += 4; ops.push({ type: 'hr', y, solid: false }); y += 10;
+      ops.push({ type: 'left', text: 'ITENS DEVOLVIDOS / TROCA:', y, font: '800 14px Arial, Helvetica, sans-serif', color: '#333' });
+      y += 20;
+      model.returnedItems.forEach((rt) => {
+        wrapCanvasText(`• ${rt}`, contentW, '600 14px Arial, Helvetica, sans-serif').forEach((ln) => {
+          ops.push({ type: 'left', text: ln, y, font: '600 14px Arial, Helvetica, sans-serif', color: '#555' });
+          y += 18;
+        });
+      });
+    }
+
+    // Summary rows
+    if (model.summaryRows && model.summaryRows.length > 0) {
+      y += 4; ops.push({ type: 'hr', y, solid: false }); y += 10;
+      model.summaryRows.forEach((r) => {
+        ops.push({ type: 'lr', left: r.label, right: r.value, y, lFont: '600 16px Arial, Helvetica, sans-serif', rFont: '700 16px Arial, Helvetica, sans-serif', lColor: '#222', rColor: '#111' });
+        y += 22;
+      });
+    }
+
+    // Total Row
+    if (model.totalRow) {
+      y += 4; ops.push({ type: 'hr', y, solid: true }); y += 12;
+      ops.push({ type: 'lr', left: model.totalRow.label, right: model.totalRow.value, y, lFont: '900 22px Arial, Helvetica, sans-serif', rFont: '900 22px Arial, Helvetica, sans-serif', lColor: '#000', rColor: '#000' });
+      y += 28;
+    }
+
+    if (model.postTotalRows && model.postTotalRows.length > 0) {
+      model.postTotalRows.forEach((r) => {
+        const f = r.bold ? '800 16px Arial, Helvetica, sans-serif' : '600 16px Arial, Helvetica, sans-serif';
+        ops.push({ type: 'lr', left: r.label, right: r.value, y, lFont: f, rFont: '800 16px Arial, Helvetica, sans-serif', lColor: '#111', rColor: '#111' });
+        y += 22;
+      });
+    }
+
+    if (model.paymentRows && model.paymentRows.length > 0) {
+      y += 4; ops.push({ type: 'hr', y, solid: false }); y += 10;
+      ops.push({ type: 'left', text: 'PAGAMENTOS RECEBIDOS:', y, font: '800 14px Arial, Helvetica, sans-serif', color: '#333' });
+      y += 20;
+      model.paymentRows.forEach((p) => {
+        ops.push({ type: 'lr', left: p.label, right: p.value, y, lFont: '600 16px Arial, Helvetica, sans-serif', rFont: '700 16px Arial, Helvetica, sans-serif', lColor: '#222', rColor: '#111' });
+        y += 22;
+      });
+    }
+
+    if (model.alreadyPaidRow) {
+      y += 4; ops.push({ type: 'hr', y, solid: false }); y += 10;
+      ops.push({ type: 'lr', left: model.alreadyPaidRow.label, right: model.alreadyPaidRow.value, y, lFont: '600 16px Arial, Helvetica, sans-serif', rFont: '700 16px Arial, Helvetica, sans-serif', lColor: '#222', rColor: '#111' });
+      y += 22;
+    }
+
+    if (model.dueBox) {
+      y += 6;
+      ops.push({ type: 'box', x: padX, y: y - 6, w: contentW, h: 38, fill: '#F5F1E8', dashed: false });
+      ops.push({ type: 'lr', left: model.dueBox.label, right: model.dueBox.value, y: y + 4, padExtra: 10, lFont: '900 19px Arial, Helvetica, sans-serif', rFont: '900 19px Arial, Helvetica, sans-serif', lColor: '#000', rColor: '#000' });
+      y += 44;
+    }
+
+    if (model.statusBadge) {
+      y += 4;
+      ops.push({ type: 'box', x: padX, y: y - 4, w: contentW, h: 32, fill: model.statusBadge.kind === 'paid' ? '#EBEBEB' : '#FFFDF8', dashed: model.statusBadge.kind !== 'paid' });
+      ops.push({ type: 'center', text: model.statusBadge.text, y: y + 4, font: '800 16px Arial, Helvetica, sans-serif', color: '#111' });
+      y += 38;
+    }
+
+    if (model.pixKey) {
+      const pixFont = '700 16px "Courier New", Courier, monospace';
+      const pixLines = wrapCanvasText(model.pixKey, contentW - 20, pixFont);
+      const boxH = 30 + pixLines.length * 20;
+      y += 4;
+      ops.push({ type: 'box', x: padX, y: y - 4, w: contentW, h: boxH, fill: '#FFFDF8', dashed: true });
+      ops.push({ type: 'center', text: 'CHAVE PIX PARA PAGAMENTO', y: y + 3, font: '800 13px Arial, Helvetica, sans-serif', color: '#222' });
+      let py = y + 23;
+      pixLines.forEach((pl) => {
+        ops.push({ type: 'center', text: pl, y: py, font: pixFont, color: '#000' });
+        py += 20;
+      });
+      y += boxH + 8;
+    }
+
+    if (model.remainingCreditRow) {
+      y += 4; ops.push({ type: 'hr', y, solid: false }); y += 10;
+      ops.push({ type: 'lr', left: model.remainingCreditRow.label, right: model.remainingCreditRow.value, y, lFont: '600 15px Arial, Helvetica, sans-serif', rFont: '800 15px Arial, Helvetica, sans-serif', lColor: '#222', rColor: '#111' });
+      y += 22;
+    }
+
+    y += 6; ops.push({ type: 'hr', y, solid: false }); y += 12;
+    const footFont = '600 15px Arial, Helvetica, sans-serif';
+    wrapCanvasText(model.footer, contentW, footFont).forEach((ln) => {
+      ops.push({ type: 'center', text: ln, y, font: footFont, color: '#333' });
+      y += 20;
+    });
+    y += 18;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.max(180, y);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFDF8';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#C9C0CC'; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
+    ctx.strokeRect(8, 8, canvas.width - 16, canvas.height - 16);
+    ctx.setLineDash([]);
+    ctx.textBaseline = 'top';
+
+    for (const op of ops) {
+      if (op.type === 'img') {
+        ctx.drawImage(op.img, op.x, op.y, op.w, op.h);
+      } else if (op.type === 'hr') {
+        ctx.save();
+        ctx.strokeStyle = op.light ? '#BBBBBB' : '#222222';
+        ctx.lineWidth = op.solid ? 2 : 1.3;
+        if (!op.solid) ctx.setLineDash(op.light ? [3, 4] : [6, 4]);
+        ctx.beginPath(); ctx.moveTo(padX, op.y); ctx.lineTo(rightX, op.y); ctx.stroke();
+        ctx.restore();
+      } else if (op.type === 'box') {
+        ctx.save();
+        ctx.fillStyle = op.fill || '#FFFDF8';
+        ctx.fillRect(op.x, op.y, op.w, op.h);
+        ctx.strokeStyle = '#111111'; ctx.lineWidth = op.dashed ? 1.5 : 2;
+        if (op.dashed) ctx.setLineDash([5, 4]);
+        ctx.strokeRect(op.x, op.y, op.w, op.h);
+        ctx.restore();
+      } else if (op.type === 'center') {
+        ctx.font = op.font; ctx.fillStyle = op.color; ctx.textAlign = 'center';
+        ctx.fillText(op.text, W / 2, op.y, contentW);
+      } else if (op.type === 'left') {
+        ctx.font = op.font; ctx.fillStyle = op.color; ctx.textAlign = 'left';
+        ctx.fillText(op.text, padX, op.y, contentW);
+      } else if (op.type === 'lr') {
+        const extra = op.padExtra || 0;
+        ctx.font = op.rFont; ctx.fillStyle = op.rColor; ctx.textAlign = 'right';
+        const rw = ctx.measureText(op.right).width;
+        ctx.fillText(op.right, rightX - extra, op.y);
+        ctx.font = op.lFont; ctx.fillStyle = op.lColor; ctx.textAlign = 'left';
+        ctx.fillText(op.left, padX + extra, op.y, Math.max(80, contentW - extra * 2 - rw - 10));
+      }
+    }
+
+    const out = canvas.toDataURL('image/png');
+    canvas.width = 0; canvas.height = 0; measureCanvas.width = 0; measureCanvas.height = 0;
+    return out;
+  }
+
+  function buildReceipt58PlainText(order, emittedAtTs = Date.now()) {
+    const W = 28, sep = '-'.repeat(W), eq = '='.repeat(W);
+    const m = buildOrderReceiptModel(order, emittedAtTs);
+    const lines = [];
+    wrapThermalLine(m.storeName.toUpperCase(), W).forEach((ln) => lines.push(centerThermal(ln, W)));
+    if (m.storeContact) wrapThermalLine(m.storeContact, W).forEach((ln) => lines.push(centerThermal(ln, W)));
+    lines.push(eq, centerThermal(m.title, W), sep);
+    m.metaRows.forEach((r) => lines.push(lrThermal(`${r.label}:`, r.value, W)));
+    lines.push(sep, lrThermal('ITEM', 'VALOR', W), sep);
+    m.items.forEach((it) => {
+      wrapThermalLine(it.title, W).forEach((ln) => lines.push(ln));
+      lines.push(lrThermal(`  ${it.sub}`, it.value, W));
+    });
+    lines.push(sep);
+    m.summaryRows.forEach((r) => lines.push(lrThermal(r.label, r.value, W)));
+    lines.push(lrThermal(m.totalRow.label, m.totalRow.value, W));
+    m.postTotalRows.forEach((r) => lines.push(lrThermal(r.label, r.value, W)));
+    if (m.paymentRows.length > 0) {
+      lines.push(sep);
+      m.paymentRows.forEach((p) => lines.push(lrThermal(p.label, p.value, W)));
+    }
+    if (m.alreadyPaidRow) lines.push(lrThermal(m.alreadyPaidRow.label, m.alreadyPaidRow.value, W));
+    if (m.dueBox) lines.push(sep, lrThermal(m.dueBox.label, m.dueBox.value, W));
+    lines.push(centerThermal(m.statusBadge.text, W));
+    if (m.pixKey) { lines.push(sep, 'PIX:'); wrapThermalLine(m.pixKey, W).forEach((ln) => lines.push(ln)); }
+    if (m.remainingCreditRow) lines.push(sep, lrThermal('Cred. restante:', m.remainingCreditRow.value, W));
     lines.push(eq);
-    wrapThermalLine(footer, W).forEach((ln) => lines.push(centerThermal(ln, W)));
-    return lines;
+    wrapThermalLine(m.footer, W).forEach((ln) => lines.push(centerThermal(ln, W)));
+    return lines.join('\n');
   }
 
   function buildReceiptWhatsText(order, emittedAtTs = Date.now()) {
@@ -1915,6 +2452,7 @@
     const storeName = (state.settings.storeName || 'Brechó Charminho').trim();
     const pixKey = (state.settings.pixKey || '').trim();
     const footer = (state.settings.captionFooter || 'Obrigada pela preferência!').trim();
+    const linkedCli = order.clientId ? state.clients.find((c) => c.id === order.clientId) : null;
     const lines = [
       `🧾 *${order.status === 'Finalizado' ? 'Recibo de Venda' : 'Resumo do Pedido'} — ${storeName}*`,
       `📌 *Pedido:* ${order.code}`,
@@ -1931,91 +2469,45 @@
       lines.push(`🏷️ Desconto: −${formatBRL(t.discount)}`);
     }
     lines.push(`💰 *Valor total:* *${formatBRL(t.total)}*`);
-    if (t.creditUsed > 0.01) lines.push(`🎟️ *Vale-Troca abatido:* −${formatBRL(t.creditUsed)}`);
-
+    if (t.creditUsed > 0.01) {
+      lines.push(`🎟️ *Crédito abatido:* −*${formatBRL(t.creditUsed)}*`);
+      const afterCred = Math.max(0, Number((t.total - t.creditUsed).toFixed(2)));
+      if (afterCred > 0.01) lines.push(`➡️ *Diferença após crédito:* ${formatBRL(afterCred)}`);
+    }
     if (t.isPaid) {
-      const payLabel = Array.isArray(order.payments) && order.payments.length > 1
+      const payLabel = Array.isArray(order.payments) && order.payments.length > 0
         ? order.payments.map((p) => `${p.method} ${formatBRL(p.amount)}`).join(' + ')
         : (order.paymentMethod || 'Pix');
       lines.push(`✅ *Status:* Quitado (${payLabel})`);
     } else {
-      if (t.paidAmount > 0.01) lines.push(`💵 *Já pago/abatido:* ${formatBRL(t.paidAmount)}`);
+      const cashOnly = Math.max(0, Number((t.paidAmount - t.creditUsed).toFixed(2)));
+      if (cashOnly > 0.01) lines.push(`💵 *Pago complementar:* ${formatBRL(cashOnly)}`);
       lines.push(`⏳ *Restante a pagar:* *${formatBRL(t.balanceDue)}*`);
       if (pixKey) lines.push(`🔑 *Chave Pix:* ${pixKey}`);
+    }
+    if (linkedCli && (Number(linkedCli.credit) || 0) > 0.01) {
+      lines.push(`🎟️ *Seu saldo de crédito atual na loja:* ${formatBRL(linkedCli.credit)}`);
     }
     if (footer) lines.push('', footer);
     return lines.join('\n').trim();
   }
 
-  async function renderReceipt58ToPngDataUrl(order, emittedAtTs = Date.now()) {
-    const lines = buildReceipt58Lines(order, emittedAtTs);
-    const logoDataUrl = state.settings.storeLogo || '';
-    let logoImg = null;
-    if (logoDataUrl) {
-      logoImg = await new Promise((resolve) => {
-        const im = new Image(); im.onload = () => resolve(im); im.onerror = () => resolve(null); im.src = logoDataUrl;
-      });
-    }
-    const canvasW = 460, padX = 22, padY = 24, fontSize = 20, lineHeight = 28;
-    let logoW = 0, logoH = 0;
-    if (logoImg) {
-      const ratio = Math.min(190 / logoImg.width, 110 / logoImg.height, 1);
-      logoW = Math.round(logoImg.width * ratio); logoH = Math.round(logoImg.height * ratio);
-    }
-    const headerSpace = logoImg ? (logoH + 16) : 0;
-    const canvas = document.createElement('canvas');
-    canvas.width = canvasW;
-    canvas.height = padY * 2 + headerSpace + lines.length * lineHeight + 12;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#FFFDF8'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = '#C9C0CC'; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
-    ctx.strokeRect(8, 8, canvas.width - 16, canvas.height - 16); ctx.setLineDash([]);
-
-    let y = padY;
-    if (logoImg) {
-      ctx.drawImage(logoImg, Math.round((canvasW - logoW) / 2), y, logoW, logoH);
-      y += logoH + 16;
-    }
-    ctx.fillStyle = '#141414'; ctx.textBaseline = 'top';
-    lines.forEach((ln) => {
-      ctx.font = (ln.includes('VALOR TOTAL:') || ln.includes('RESTA PAGAR:') || ln.includes('***'))
-        ? `700 ${fontSize}px "Courier New", Courier, monospace`
-        : `600 ${fontSize}px "Courier New", Courier, monospace`;
-      ctx.fillText(ln, padX, y);
-      y += lineHeight;
-    });
-    const out = canvas.toDataURL('image/png');
-    canvas.width = 0; canvas.height = 0;
-    return out;
-  }
-
-  function printReceipt58Window(order, emittedAtTs = Date.now()) {
-    const text = buildReceipt58Lines(order, emittedAtTs).join('\n');
-    const logo = state.settings.storeLogo || '';
-    const win = window.open('', '_blank', 'width=340,height=640');
-    if (!win) { showToast('Permita pop-ups para imprimir ou use Enviar Imagem.'); return; }
-    win.document.write(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8" /><title>Recibo 58mm - ${escapeHtml(order.code)}</title><style>@page{size:58mm auto;margin:2mm;}*{box-sizing:border-box;}body{margin:0;padding:4px;width:54mm;font-family:"Courier New",Courier,monospace;font-size:11px;line-height:1.32;color:#000;background:#fff;}.logo{display:block;max-width:34mm;max-height:20mm;object-fit:contain;margin:0 auto 5px;}pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:inherit;}</style></head><body>${logo ? `<img class="logo" src="${logo}" alt="Logo" />` : ''}<pre>${escapeHtml(text)}</pre><script>window.onload=function(){setTimeout(function(){window.print();},180);};</script></body></html>`);
-    win.document.close();
-  }
-
   function openReceipt58Modal(order) {
     const emittedAt = Date.now();
-    const receiptText = buildReceipt58Lines(order, emittedAt).join('\n');
-    const logo = state.settings.storeLogo || '';
+    const model = buildOrderReceiptModel(order, emittedAt);
+    const bodyHtml = renderStructuredReceiptHtml(model);
+    const plainText = buildReceipt58PlainText(order, emittedAt);
     const t = getOrderTotals(order);
 
     openModal(`
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
         <div>
           <strong>🧾 Recibo 58mm — ${escapeHtml(order.code)}</strong>
-          <div class="list-sub">${t.isPaid ? 'Quitado' : `Falta pagar ${formatBRL(t.balanceDue)}`}</div>
+          <div class="list-sub">${t.isPaid ? 'Quitado' : `Falta pagar ${formatBRL(t.balanceDue)}`}${t.creditUsed > 0.01 ? ` · Créd. abatido ${formatBRL(t.creditUsed)}` : ''}</div>
         </div>
         <button id="btnCloseRec58" type="button" class="btn btn-secondary btn-xs">✕</button>
       </div>
-      <div class="receipt58-paper">
-        ${logo ? `<img src="${logo}" alt="Logo" class="receipt58-logo" />` : ''}
-        <pre class="receipt58-text">${escapeHtml(receiptText)}</pre>
-      </div>
+      <div class="receipt58-paper">${bodyHtml}</div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
         <button id="btnPrintRec58" type="button" class="btn btn-blue btn-sm">🖨️ Imprimir / PDF 58mm</button>
         <button id="btnShareImgRec58" type="button" class="btn btn-primary btn-sm">🖼️ Enviar Imagem</button>
@@ -2025,11 +2517,11 @@
     `);
 
     document.getElementById('btnCloseRec58').onclick = closeModal;
-    document.getElementById('btnPrintRec58').onclick = () => printReceipt58Window(order, emittedAt);
+    document.getElementById('btnPrintRec58').onclick = () => printStructured58Window(`Recibo 58mm - ${order.code}`, bodyHtml);
     document.getElementById('btnShareImgRec58').onclick = async () => {
       showToast('Gerando imagem da nota 58mm...');
       try {
-        const pngDataUrl = await renderReceipt58ToPngDataUrl(order, emittedAt);
+        const pngDataUrl = await renderStructuredReceiptToPng(model);
         const filename = `recibo-58mm-${order.code.replace('#', '')}.png`;
         const file = dataUrlToFile(pngDataUrl, filename);
         if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -2051,7 +2543,146 @@
       showToast('Recibo aberto no WhatsApp!');
     };
     document.getElementById('btnCopyRec58').onclick = async () => {
-      try { await navigator.clipboard.writeText(receiptText); showToast('Recibo copiado!'); } catch {}
+      try { await navigator.clipboard.writeText(plainText); showToast('Recibo copiado!'); } catch {}
+    };
+  }
+
+  // =========================================================================
+  // 6B. RECIBO DE CRÉDITO 58MM DA CLIENTE (MESMO LAYOUT ESTRUTURADO)
+  // =========================================================================
+  function buildCreditReceiptModel(client, emittedAtTs = Date.now(), highlightPurchase = null) {
+    const storeName = (state.settings.storeName || 'Brechó Charminho').trim();
+    const storeContact = (state.settings.storeContact || '').trim();
+    const logo = state.settings.storeLogo || '';
+    const footer = (state.settings.captionFooter || 'Válido para compras na loja!').trim();
+    const curCredit = Math.max(0, Number(client.credit) || 0);
+    const curDebt = Math.max(0, Number(client.debt) || 0);
+
+    const metaRows = [
+      { label: 'Emissão', value: formatFullDateTimeBR(emittedAtTs) },
+      { label: 'Cliente', value: client.name || 'Cliente' }
+    ];
+    if (client.phone) metaRows.push({ label: 'WhatsApp', value: client.phone });
+
+    let itemsHeader = null;
+    let items = [];
+    if (highlightPurchase) {
+      itemsHeader = { left: 'CRÉDITO GERADO', right: 'VALOR' };
+      items = [{
+        title: highlightPurchase.description || 'Compra de peças',
+        sub: `${highlightPurchase.qty || 1} peça(s)`,
+        value: `+${formatBRL(highlightPurchase.amount)}`
+      }];
+    } else {
+      const recentLogs = state.creditLogs
+        .filter((lg) => lg.clientId === client.id)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .slice(0, 6);
+      if (recentLogs.length > 0) {
+        itemsHeader = { left: 'MOVIMENTAÇÃO', right: 'VALOR' };
+        items = recentLogs.map((lg) => ({
+          title: lg.description,
+          sub: formatDateBR(lg.date),
+          value: `${lg.delta >= 0 ? '+' : '-'}${formatBRL(Math.abs(lg.delta))}`
+        }));
+      }
+    }
+
+    return {
+      storeName,
+      storeContact,
+      logo,
+      title: 'COMPROVANTE DE CRÉDITO',
+      metaRows,
+      itemsHeader,
+      items,
+      returnedItems: [],
+      summaryRows: [],
+      totalRow: null,
+      postTotalRows: [],
+      paymentRows: [],
+      isPaid: true,
+      alreadyPaidRow: null,
+      dueBox: { label: 'CRÉDITO ATUAL', value: formatBRL(curCredit) },
+      statusBadge: { text: 'SALDO DISPONÍVEL NA LOJA', kind: 'paid' },
+      pixKey: '',
+      remainingCreditRow: curDebt > 0.01 ? { label: 'Obs. Fiado em aberto', value: formatBRL(curDebt) } : null,
+      footer
+    };
+  }
+
+  function buildCreditReceiptWhatsText(client, emittedAtTs = Date.now(), highlightPurchase = null) {
+    const storeName = (state.settings.storeName || 'Brechó Charminho').trim();
+    const curCredit = Math.max(0, Number(client.credit) || 0);
+    const footer = (state.settings.captionFooter || 'Válido para compras na loja!').trim();
+    const lines = [
+      `🎟️ *Comprovante de Crédito — ${storeName}*`,
+      `🕒 *Data/Hora:* ${formatFullDateTimeBR(emittedAtTs)}`,
+      `👤 *Cliente:* ${client.name || 'Cliente'}`,
+      ''
+    ];
+    if (highlightPurchase) {
+      lines.push(`🤝 *Peças entregues/compradas:* ${highlightPurchase.description}`);
+      lines.push(`➕ *Crédito adicionado:* +${formatBRL(highlightPurchase.amount)}`);
+      lines.push('');
+    }
+    lines.push(`💰 *Crédito acumulado disponível:* *${formatBRL(curCredit)}*`);
+    if (footer) lines.push('', footer);
+    return lines.join('\n').trim();
+  }
+
+  function openCreditReceipt58Modal(client, highlightPurchase = null) {
+    const freshClient = state.clients.find((c) => c.id === client.id) || client;
+    const emittedAt = Date.now();
+    const model = buildCreditReceiptModel(freshClient, emittedAt, highlightPurchase);
+    const bodyHtml = renderStructuredReceiptHtml(model);
+    const whatsText = buildCreditReceiptWhatsText(freshClient, emittedAt, highlightPurchase);
+
+    openModal(`
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+        <div>
+          <strong>🧾 Recibo de Crédito 58mm</strong>
+          <div class="list-sub">${escapeHtml(freshClient.name)} · Saldo: <strong style="color:var(--primary-dark);">${formatBRL(freshClient.credit || 0)}</strong></div>
+        </div>
+        <button id="btnCloseCredRec58" type="button" class="btn btn-secondary btn-xs">✕</button>
+      </div>
+      <div class="receipt58-paper">${bodyHtml}</div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <button id="btnPrintCredRec58" type="button" class="btn btn-blue btn-sm">🖨️ Imprimir / PDF 58mm</button>
+        <button id="btnShareImgCredRec58" type="button" class="btn btn-primary btn-sm">🖼️ Enviar Imagem</button>
+        <button id="btnWhatsCredRec58" type="button" class="btn btn-sage btn-sm">💬 Enviar WhatsApp</button>
+        <button id="btnCopyCredRec58" type="button" class="btn btn-secondary btn-sm">📋 Copiar Texto</button>
+      </div>
+    `);
+
+    document.getElementById('btnCloseCredRec58').onclick = closeModal;
+    document.getElementById('btnPrintCredRec58').onclick = () => printStructured58Window(`Recibo Credito - ${freshClient.name}`, bodyHtml);
+    document.getElementById('btnShareImgCredRec58').onclick = async () => {
+      showToast('Gerando imagem do recibo de crédito...');
+      try {
+        const pngDataUrl = await renderStructuredReceiptToPng(model);
+        const safeName = String(freshClient.name || 'cliente').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20);
+        const filename = `recibo-credito-${safeName}.png`;
+        const file = dataUrlToFile(pngDataUrl, filename);
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ title: `Comprovante de Crédito — ${freshClient.name}`, files: [file] });
+          return;
+        }
+        const a = document.createElement('a'); a.href = pngDataUrl; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        showToast('Imagem do recibo de crédito baixada!');
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showToast('Não foi possível gerar a imagem.');
+      }
+    };
+    document.getElementById('btnWhatsCredRec58').onclick = async () => {
+      try { await navigator.clipboard.writeText(whatsText); } catch {}
+      window.open(buildWhatsUrl(freshClient.phone, whatsText), '_blank');
+      showToast('Comprovante aberto no WhatsApp!');
+    };
+    document.getElementById('btnCopyCredRec58').onclick = async () => {
+      try { await navigator.clipboard.writeText(whatsText); showToast('Comprovante copiado!'); } catch {}
     };
   }
 
@@ -2117,6 +2748,56 @@
     }
   }
 
+  function populateLaunchClientSelect(forceSelectId = null) {
+    const sel = document.getElementById('launchSourceClientId');
+    if (!sel) return;
+    const prev = forceSelectId !== null ? forceSelectId : sel.value;
+    const sorted = [...state.clients].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'));
+    sel.innerHTML = `<option value="">— Selecione a cliente —</option>` +
+      sorted.map((c) => {
+        const cr = Number(c.credit) > 0.01 ? ` (Créd: ${formatBRL(c.credit)})` : '';
+        return `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}${cr}</option>`;
+      }).join('');
+    if (prev && sorted.some((c) => c.id === prev)) sel.value = prev;
+    updateLaunchClientBuyUI();
+  }
+
+  function updateLaunchClientBuyUI() {
+    const chk = document.getElementById('chkLaunchFromClient');
+    const box = document.getElementById('launchClientBuyBox');
+    const hint = document.getElementById('launchClientBuyHint');
+    const btnRec = document.getElementById('btnLaunchClientCreditRec');
+    if (!chk || !box) return;
+    const active = chk.checked;
+    box.classList.toggle('hidden', !active);
+    if (!active) return;
+
+    const cliId = document.getElementById('launchSourceClientId').value;
+    const cli = cliId ? state.clients.find((c) => c.id === cliId) : null;
+    const cost = Math.max(0, Number(document.getElementById('launchCost').value) || 0);
+    const qty = Math.max(1, Math.floor(Number(document.getElementById('launchQty').value) || 1));
+    const totalPay = Number((cost * qty).toFixed(2));
+    const sett = document.getElementById('launchBuySettlement').value;
+
+    if (btnRec) {
+      btnRec.classList.toggle('hidden', !cli);
+      if (cli) btnRec.textContent = `🧾 Recibo Crédito (${formatBRL(cli.credit || 0)})`;
+    }
+
+    if (!hint) return;
+    if (!cli) {
+      hint.textContent = 'Selecione a cliente acima e preencha o campo "Custo de compra / valor pago à cliente".';
+    } else if (totalPay <= 0.009) {
+      hint.textContent = `Informe o valor pago à ${cli.name} no campo "Custo de compra" acima.`;
+    } else if (sett === 'credito') {
+      const nextBal = Number(((Number(cli.credit) || 0) + totalPay).toFixed(2));
+      hint.textContent = `🎟️ Vai creditar +${formatBRL(totalPay)} para ${cli.name} (crédito acumulado ficará ${formatBRL(nextBal)}).`;
+    } else {
+      const labels = { pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartão' };
+      hint.textContent = `💵 Vai registrar compra de ${formatBRL(totalPay)} de ${cli.name} e lançar saída (${labels[sett] || sett}) no Caixa.`;
+    }
+  }
+
   function clearLaunchForm(keepClassifications = true) {
     launchPhotos = [];
     renderLaunchPhotosStrip();
@@ -2131,8 +2812,15 @@
       document.getElementById('launchAudience').value = 'Feminino';
       document.getElementById('launchSize').value = 'M';
       document.getElementById('launchCondition').value = 'Seminovo';
+      const chkCli = document.getElementById('chkLaunchFromClient');
+      if (chkCli) chkCli.checked = false;
+    } else {
+      const chkKeep = document.getElementById('chkLaunchKeepClient');
+      const chkCli = document.getElementById('chkLaunchFromClient');
+      if (chkCli && chkKeep && !chkKeep.checked) chkCli.checked = false;
     }
     document.getElementById('launchNextCode').textContent = formatCode(state.settings.nextCodeNumber);
+    populateLaunchClientSelect();
     refreshLaunchCaption();
   }
 
@@ -2145,18 +2833,32 @@
     }
     const qty = Math.max(1, Math.floor(Number(document.getElementById('launchQty').value) || 1));
     const cost = Math.max(0, Number(document.getElementById('launchCost').value) || 0);
+    const fromClient = Boolean(document.getElementById('chkLaunchFromClient') && document.getElementById('chkLaunchFromClient').checked);
+    const srcClientId = fromClient ? document.getElementById('launchSourceClientId').value : '';
+    const srcClient = srcClientId ? state.clients.find((c) => c.id === srcClientId) : null;
+    const settlement = fromClient ? document.getElementById('launchBuySettlement').value : '';
+    const totalBuyAmount = Number((cost * qty).toFixed(2));
+
+    if (fromClient) {
+      if (!srcClient) { showToast('Selecione a cliente dona da peça.'); return null; }
+      if (totalBuyAmount <= 0.009) { showToast('Informe o valor pago à cliente no campo "Custo de compra".'); return null; }
+    }
+
     const codeNum = Number(state.settings.nextCodeNumber) || 1;
     const code = formatCode(codeNum);
+    const size = document.getElementById('launchSize').value;
 
     const newItem = {
       id: uid(), code, name,
       price: Number(price.toFixed(2)), originalPrice: 0, cost: Number(cost.toFixed(2)), qty,
       category: document.getElementById('launchCategory').value,
       audience: document.getElementById('launchAudience').value,
-      size: document.getElementById('launchSize').value,
+      size,
       condition: document.getElementById('launchCondition').value,
       details: document.getElementById('launchDetails').value.trim(),
       caption: captionText, status: 'Disponível', reservedFor: '', orderId: '',
+      sourceClientId: srcClient ? srcClient.id : '',
+      sourceClientName: srcClient ? srcClient.name : '',
       photos: [...launchPhotos], createdAt: Date.now(), createdDate: todayISO(), updatedAt: Date.now()
     };
 
@@ -2164,8 +2866,77 @@
     state.items.unshift(newItem);
     state.settings.nextCodeNumber = codeNum + 1;
     await dbPut('settings', state.settings);
-    await markChanged();
+
+    if (fromClient && srcClient && totalBuyAmount > 0.009) {
+      await registerClientPurchaseRecord({
+        client: srcClient,
+        description: `${code} ${name} (Tam ${size})${qty > 1 ? ` ×${qty}` : ''}`,
+        qty,
+        amount: totalBuyAmount,
+        settlement,
+        launchExpense: settlement !== 'credito',
+        itemId: newItem.id,
+        itemCode: code,
+        notes: 'Cadastrado via Lançamento'
+      });
+    } else {
+      await markChanged();
+    }
+
     return newItem;
+  }
+
+  async function registerClientPurchaseRecord({ client, description, qty = 1, amount, settlement = 'credito', launchExpense = true, itemId = '', itemCode = '', notes = '' }) {
+    const cleanAmt = Number((Number(amount) || 0).toFixed(2));
+    const purchaseId = uid();
+    let txId = '';
+
+    if (settlement === 'credito') {
+      client.credit = Number(((Number(client.credit) || 0) + cleanAmt).toFixed(2));
+      client.updatedAt = Date.now();
+      await dbPut('clients', client);
+      await logCreditMovement({
+        clientId: client.id,
+        type: 'entrada_compra',
+        delta: cleanAmt,
+        balanceAfter: client.credit,
+        description: `Peça(s) comprada(s): ${description}`,
+        refId: purchaseId
+      });
+    } else if (launchExpense && cleanAmt > 0.009) {
+      const methodMap = { pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartão' };
+      const payLabel = methodMap[settlement] || 'Dinheiro';
+      txId = uid();
+      const tx = {
+        id: txId, type: 'despesa', date: todayISO(), createdAt: Date.now(),
+        amount: cleanAmt, paymentMethod: payLabel,
+        clientId: client.id, clientName: client.name, purchaseId,
+        itemId, itemCode,
+        description: `Compra de cliente (${client.name}): ${description}`
+      };
+      await dbPut('transactions', tx);
+      state.transactions.unshift(tx);
+    }
+
+    const purchaseObj = {
+      id: purchaseId,
+      date: todayISO(),
+      createdAt: Date.now(),
+      clientId: client.id,
+      clientName: client.name,
+      description,
+      itemId,
+      itemCode,
+      qty: Math.max(1, Math.floor(Number(qty) || 1)),
+      amount: cleanAmt,
+      settlement,
+      transactionId: txId,
+      notes
+    };
+    await dbPut('purchases', purchaseObj);
+    state.purchases.unshift(purchaseObj);
+    await markChanged();
+    return purchaseObj;
   }
 
   async function shareItemToNetworks(item, captionText) {
@@ -2190,6 +2961,7 @@
 
   function renderLaunchView() {
     document.getElementById('launchNextCode').textContent = formatCode(state.settings.nextCodeNumber);
+    populateLaunchClientSelect();
     refreshLaunchCaption();
     const today = todayISO();
     const todayItems = state.items
@@ -2334,6 +3106,7 @@
                 ${it.status === 'Disponível' && ageDays >= 30 ? `<span class="status-pill out">${ageDays}d parada</span>` : ''}
               </div>
               ${it.reservedFor ? `<div class="item-note" style="color:var(--primary-dark);font-weight:600;">🛍️ Reservado: ${escapeHtml(it.reservedFor)}</div>` : ''}
+              ${it.sourceClientName ? `<div class="item-note" style="color:var(--purple);font-weight:600;">🤝 Comprado de: ${escapeHtml(it.sourceClientName)}</div>` : ''}
               ${it.details ? `<div class="item-note">${escapeHtml(it.details)}</div>` : ''}
             </div>
           </div>
@@ -2379,7 +3152,18 @@
     listEl.querySelectorAll('[data-del-item]').forEach((btn) => {
       btn.onclick = async () => {
         const it = state.items.find((x) => x.id === btn.dataset.delItem);
-        if (!it || !confirm(`Excluir "${it.code} · ${it.name}" do estoque?`)) return;
+        if (!it) return;
+        const openOrds = state.orders.filter((o) => o.status === 'Aberto' && (o.items || []).some((x) => x.itemId === it.id));
+        const warn = openOrds.length > 0 ? `
+
+Atenção: esta peça está em ${openOrds.length} sacola(s) aberta(s) e também será removida dela(s).` : '';
+        if (!confirm(`Excluir "${it.code} · ${it.name}" do estoque?${warn}`)) return;
+        for (const ord of openOrds) {
+          ord.items = (ord.items || []).filter((x) => x.itemId !== it.id);
+          ord.finalAmountOverride = undefined;
+          ord.updatedAt = Date.now();
+          await dbPut('orders', ord);
+        }
         await dbDelete('items', it.id);
         state.items = state.items.filter((x) => x.id !== it.id);
         await markChanged(); renderStockView(); showToast('Item excluído.');
@@ -2737,17 +3521,30 @@
   }
 
   function openEditItemModal(item) {
+    let editPhotos = Array.isArray(item.photos) ? [...item.photos] : [];
+
     openModal(`
-      <h3 style="margin:0 0 12px;">Editar Item ${escapeHtml(item.code)}</h3>
+      <h3 style="margin:0 0 10px;">✏️ Editar Item ${escapeHtml(item.code)}</h3>
+
+      <div class="form-group full" style="margin-bottom:10px;">
+        <label>Fotos da peça (${editPhotos.length}/6)</label>
+        <div style="display:flex; gap:8px; margin-bottom:6px;">
+          <label for="edPhotosInput" class="btn btn-blue btn-xs" style="margin:0;">🖼️ + Adicionar Fotos</label>
+          <input id="edPhotosInput" type="file" accept="image/*" multiple class="hidden" />
+        </div>
+        <div id="edPhotosStrip" class="launch-photos-strip"></div>
+      </div>
+
       <div class="form-grid">
         <div class="form-group full"><label for="edName">Nome do produto *</label><input id="edName" type="text" value="${escapeHtml(item.name)}" /></div>
         <div class="form-group"><label for="edPrice">Valor venda (R$) *</label><input id="edPrice" type="number" step="0.50" min="0" value="${Number(item.price || 0).toFixed(2)}" /></div>
         <div class="form-group"><label for="edCost">Custo compra (R$)</label><input id="edCost" type="number" step="0.50" min="0" value="${Number(item.cost || 0).toFixed(2)}" /></div>
+        <div class="form-group"><label for="edQty">Quantidade</label><input id="edQty" type="number" min="1" step="1" value="${Math.max(1, Math.floor(Number(item.qty) || 1))}" /></div>
         <div class="form-group"><label for="edSize">Tamanho</label><select id="edSize">${SIZES.map((s) => `<option value="${s}" ${item.size === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
         <div class="form-group"><label for="edCategory">Classificação</label><select id="edCategory">${CATEGORIES.map((c) => `<option value="${c}" ${item.category === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
         <div class="form-group"><label for="edAudience">Público</label><select id="edAudience">${AUDIENCES.map((a) => `<option value="${a}" ${item.audience === a ? 'selected' : ''}>${a}</option>`).join('')}</select></div>
         <div class="form-group"><label for="edCondition">Estado</label><select id="edCondition">${CONDITIONS.map((c) => `<option value="${c}" ${item.condition === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
-        <div class="form-group full"><label for="edStatus">Status</label><select id="edStatus">
+        <div class="form-group"><label for="edStatus">Status</label><select id="edStatus">
           <option value="Disponível" ${item.status === 'Disponível' ? 'selected' : ''}>Disponível</option>
           <option value="Reservado" ${item.status === 'Reservado' ? 'selected' : ''}>Reservado</option>
           <option value="Vendido" ${item.status === 'Vendido' ? 'selected' : ''}>Vendido</option>
@@ -2760,25 +3557,67 @@
         <button id="btnSaveEdItem" class="btn btn-primary" style="flex:1;">Salvar</button>
       </div>
     `);
+
+    const renderEdPhotos = () => {
+      const strip = document.getElementById('edPhotosStrip');
+      if (!strip) return;
+      if (editPhotos.length === 0) {
+        strip.innerHTML = '<div class="list-sub" style="grid-column:1/-1;">Sem fotos nesta peça.</div>';
+        return;
+      }
+      strip.innerHTML = editPhotos.map((src, i) => `
+        <div class="launch-photo-thumb">
+          <img src="${src}" alt="Foto ${i + 1}" />
+          <button type="button" class="launch-photo-remove" data-rm-ed-photo="${i}">✕</button>
+        </div>
+      `).join('');
+      strip.querySelectorAll('[data-rm-ed-photo]').forEach((btn) => {
+        btn.onclick = () => { editPhotos.splice(Number(btn.dataset.rmEdPhoto), 1); renderEdPhotos(); };
+      });
+    };
+
+    renderEdPhotos();
+
+    document.getElementById('edPhotosInput').onchange = async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length === 0) return;
+      showToast('Otimizando foto(s)...');
+      for (const f of files) {
+        if (editPhotos.length >= 6) { showToast('Limite de 6 fotos atingido.'); break; }
+        try {
+          editPhotos.push(await compressImageLowMemory(f, 1280, 0.78));
+          renderEdPhotos();
+        } catch { showToast('Erro ao processar foto.'); }
+      }
+    };
+
     document.getElementById('btnCancelEdItem').onclick = closeModal;
     document.getElementById('btnSaveEdItem').onclick = async () => {
       const name = document.getElementById('edName').value.trim();
       const price = Number(document.getElementById('edPrice').value);
       if (!name || isNaN(price) || price < 0) return showToast('Preencha nome e valor válidos.');
-      item.name = name; item.price = Number(price.toFixed(2));
+      item.name = name;
+      item.price = Number(price.toFixed(2));
       item.cost = Math.max(0, Number(document.getElementById('edCost').value) || 0);
+      item.qty = Math.max(1, Math.floor(Number(document.getElementById('edQty').value) || 1));
       item.size = document.getElementById('edSize').value;
       item.category = document.getElementById('edCategory').value;
       item.audience = document.getElementById('edAudience').value;
       item.condition = document.getElementById('edCondition').value;
       item.status = document.getElementById('edStatus').value;
+      if (item.status === 'Disponível') { item.reservedFor = ''; item.orderId = ''; }
       item.details = document.getElementById('edDetails').value.trim();
+      item.photos = editPhotos;
       item.caption = buildCaptionFromItem(item);
       item.updatedAt = Date.now();
-      await dbPut('items', item); await markChanged(); closeModal(); renderStockView(); showToast('Item atualizado!');
+      await dbPut('items', item);
+      await markChanged();
+      closeModal();
+      renderStockView();
+      showToast('Item atualizado!');
     };
   }
-
 
   // =========================================================================
   // 9. ABA PEDIDOS / VENDAS (SACOLA, CHECKOUT MISTO/TROCO/VALE-TROCA & TROCAS)
@@ -2809,16 +3648,14 @@
   async function addItemsToOrder(order, stockItems) {
     order.items = order.items || [];
     for (const stItem of stockItems) {
-      if (order.items.some((x) => x.itemId === stItem.id && !x.returned)) continue;
+      const curQty = Math.max(1, Math.floor(Number(stItem.qty) || 1));
+      if (stItem.status !== 'Disponível') continue;
       order.items.push({
+        lineId: uid(),
         itemId: stItem.id, code: stItem.code, name: stItem.name, size: stItem.size,
         category: stItem.category, price: Number(stItem.price) || 0, cost: Number(stItem.cost) || 0, returned: false
       });
-      stItem.status = 'Reservado';
-      stItem.reservedFor = `${order.clientName || 'Cliente'} (${order.code})`;
-      stItem.orderId = order.id;
-      stItem.updatedAt = Date.now();
-      await dbPut('items', stItem);
+      await consumeStockUnit(stItem, 'Reservado', order);
     }
     order.finalAmountOverride = undefined;
     order.updatedAt = Date.now();
@@ -2826,16 +3663,18 @@
     await markChanged();
   }
 
-  async function removeItemFromOrder(order, itemId) {
-    order.items = (order.items || []).filter((x) => x.itemId !== itemId);
+  async function removeItemFromOrder(order, lineOrItemId) {
+    const idx = (order.items || []).findIndex((x) => x.lineId === lineOrItemId || x.itemId === lineOrItemId);
+    if (idx < 0) return;
+    const removed = order.items[idx];
+    order.items.splice(idx, 1);
     order.finalAmountOverride = undefined;
     order.updatedAt = Date.now();
     await dbPut('orders', order);
 
-    const stockItem = state.items.find((i) => i.id === itemId);
-    if (stockItem && stockItem.status === 'Reservado') {
-      stockItem.status = 'Disponível'; stockItem.reservedFor = ''; stockItem.orderId = ''; stockItem.updatedAt = Date.now();
-      await dbPut('items', stockItem);
+    const stockItem = state.items.find((i) => i.id === removed.itemId);
+    if (stockItem) {
+      await releaseStockUnit(stockItem);
     }
     await markChanged();
   }
@@ -2920,14 +3759,14 @@
                     </div>
                     <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
                       <strong>${formatBRL(it.price)}</strong>
-                      ${isOpen ? `<button type="button" class="btn btn-danger btn-xs" style="padding:2px 6px;" data-rm-ord-item="${escapeHtml(ord.id)}|${escapeHtml(it.itemId)}">✕</button>` : ''}
+                      ${isOpen ? `<button type="button" class="btn btn-danger btn-xs" style="padding:2px 6px;" data-rm-ord-item="${escapeHtml(ord.id)}|${escapeHtml(it.lineId || it.itemId)}">✕</button>` : ''}
                     </div>
                   </div>
                 `).join('')
             }
             ${t.discount > 0.01 ? `<div class="list-sub" style="margin-top:5px; color:var(--primary-dark); font-weight:600;">🏷️ Desconto: −${formatBRL(t.discount)}</div>` : ''}
-            ${t.creditUsed > 0.01 ? `<div class="list-sub" style="margin-top:3px; color:var(--purple); font-weight:600;">🎟️ Vale-Troca abatido: −${formatBRL(t.creditUsed)}</div>` : ''}
-            ${hasBalance && t.paidAmount > 0.01 ? `<div class="list-sub" style="margin-top:3px; color:var(--blue-dark); font-weight:600;">💵 Pago/Abatido: ${formatBRL(t.paidAmount)} · Falta: ${formatBRL(t.balanceDue)}</div>` : ''}
+            ${t.creditUsed > 0.01 ? `<div class="list-sub" style="margin-top:4px; color:var(--purple); font-weight:700;">🎟️ Crédito abatido: −${formatBRL(t.creditUsed)}${t.total - t.creditUsed > 0.01 ? ` · Diferença: ${formatBRL(Math.max(0, t.total - t.creditUsed))}` : ' (100% no crédito)'}</div>` : ''}
+            ${hasBalance ? `<div class="list-sub" style="margin-top:3px; color:var(--danger); font-weight:700;">⏳ Falta cliente pagar: ${formatBRL(t.balanceDue)}${t.paidAmount - t.creditUsed > 0.01 ? ` (já pagou ${formatBRL(t.paidAmount - t.creditUsed)})` : ''}</div>` : ''}
           </div>
 
           <div class="item-actions">
@@ -2982,10 +3821,7 @@
         if (!ord || !confirm(`Cancelar o pedido ${ord.code} de ${ord.clientName}? As peças voltarão para Disponível.`)) return;
         for (const it of (ord.items || [])) {
           const stItem = state.items.find((x) => x.id === it.itemId);
-          if (stItem && stItem.status === 'Reservado') {
-            stItem.status = 'Disponível'; stItem.reservedFor = ''; stItem.orderId = ''; stItem.updatedAt = Date.now();
-            await dbPut('items', stItem);
-          }
+          if (stItem) await releaseStockUnit(stItem);
         }
         await dbDelete('orders', ord.id);
         state.orders = state.orders.filter((o) => o.id !== ord.id);
@@ -3000,7 +3836,7 @@
     if (t.count === 0) { showToast('Adicione pelo menos 1 peça antes de fechar.'); return; }
 
     const clientOpts = `<option value="">— Cliente avulsa / Sem cadastro —</option>` +
-      state.clients
+      [...state.clients]
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
         .map((c) => {
           const cr = Number(c.credit) > 0.01 ? ` [Vale ${formatBRL(c.credit)}]` : '';
@@ -3028,7 +3864,6 @@
         </div>
       </div>
 
-      <!-- Caixa Vale-Troca / Crédito da Cliente -->
       <div id="coCreditBox" class="highlight-box pink hidden">
         <div style="font-weight:700; margin-bottom:4px;" id="coCreditTitle"></div>
         <label class="checkbox-row" style="margin:4px 0 6px;">
@@ -3041,7 +3876,6 @@
         </div>
       </div>
 
-      <!-- Pagamento Principal -->
       <div class="form-grid">
         <div class="form-group">
           <label for="coMethod1">Forma de pagamento 1</label>
@@ -3055,7 +3889,6 @@
         </div>
       </div>
 
-      <!-- Pagamento Misto (2ª forma) -->
       <label class="checkbox-row" style="margin-top:-2px;">
         <input id="chkCoMixed" type="checkbox" />
         <span>💳 Dividir pagamento (Pagamento Misto — ex: Pix + Dinheiro)</span>
@@ -3076,7 +3909,6 @@
         </div>
       </div>
 
-      <!-- Calculadora de Troco (aparece quando usa Dinheiro) -->
       <div id="coChangeBox" class="highlight-box sage hidden">
         <div class="form-grid" style="align-items:end;">
           <div class="form-group" style="margin-bottom:0;">
@@ -3131,31 +3963,35 @@
       document.getElementById('coCreditAmtWrap').classList.toggle('hidden', !useCred);
       const credApplied = useCred ? Math.min(maxCred, total, Math.max(0, Number(document.getElementById('coCreditUse').value) || 0)) : 0;
 
-      const m1 = document.getElementById('coMethod1').value;
       const isMixed = document.getElementById('chkCoMixed').checked;
+      const selM1 = document.getElementById('coMethod1');
+      if (isMixed && selM1.value === 'Fiado') selM1.value = 'Pix';
+      const m1 = selM1.value;
+      const amt1Inp = document.getElementById('coAmt1');
+      amt1Inp.disabled = (m1 === 'Fiado' && !isMixed);
       document.getElementById('coMixedRow').classList.toggle('hidden', !isMixed);
       const m2 = document.getElementById('coMethod2').value;
 
       if (autoAdjustPrimary) {
         const needed = Math.max(0, Number((total - credApplied).toFixed(2)));
         if (m1 === 'Fiado' && !isMixed) {
-          document.getElementById('coAmt1').value = '0.00';
+          amt1Inp.value = '0.00';
           document.getElementById('coAmt2').value = '0.00';
         } else if (!isMixed) {
-          document.getElementById('coAmt1').value = needed.toFixed(2);
+          amt1Inp.value = needed.toFixed(2);
           document.getElementById('coAmt2').value = '0.00';
         } else {
-          const a1 = Math.min(needed, Math.max(0, Number(document.getElementById('coAmt1').value) || 0));
+          const a1 = Math.min(needed, Math.max(0, Number(amt1Inp.value) || 0));
           document.getElementById('coAmt2').value = Math.max(0, Number((needed - a1).toFixed(2))).toFixed(2);
         }
       }
 
-      const a1 = m1 === 'Fiado' ? 0 : Math.max(0, Number(document.getElementById('coAmt1').value) || 0);
+      const a1 = m1 === 'Fiado' ? 0 : Math.max(0, Number(amt1Inp.value) || 0);
       const a2 = isMixed ? Math.max(0, Number(document.getElementById('coAmt2').value) || 0) : 0;
       const totalApplied = Number((credApplied + a1 + a2).toFixed(2));
+      const excess = Number((totalApplied - total).toFixed(2));
       const balanceDue = Math.max(0, Number((total - totalApplied).toFixed(2)));
 
-      // Calculadora de troco quando alguma parcela for Dinheiro
       const cashPortion = (m1 === 'Dinheiro' ? a1 : 0) + (isMixed && m2 === 'Dinheiro' ? a2 : 0);
       const changeBox = document.getElementById('coChangeBox');
       if (cashPortion > 0.01) {
@@ -3168,10 +4004,16 @@
       }
 
       const sumEl = document.getElementById('coSummaryHint');
-      if (balanceDue > 0.01) {
-        sumEl.innerHTML = `Pago/Abatido agora: <strong>${formatBRL(totalApplied)}</strong> · <strong style="color:var(--primary-dark);">Resta pagar: ${formatBRL(balanceDue)}</strong> (entra no Fiado e no Recibo 58mm com Pix)`;
+      const diffAfterCred = Math.max(0, Number((total - credApplied).toFixed(2)));
+      const credLine = credApplied > 0.01
+        ? `<div>🎟️ Crédito abatido: <strong>−${formatBRL(credApplied)}</strong>${diffAfterCred > 0.01 ? ` · Diferença: <strong>${formatBRL(diffAfterCred)}</strong>` : ''}</div>`
+        : '';
+      if (excess > 0.02) {
+        sumEl.innerHTML = `${credLine}<strong style="color:var(--danger);">⚠️ Atenção:</strong> a soma dos pagamentos (${formatBRL(totalApplied)}) está <strong>${formatBRL(excess)} acima</strong> do total (${formatBRL(total)}). Ajuste os valores ou use a calculadora de troco.`;
+      } else if (balanceDue > 0.01) {
+        sumEl.innerHTML = `${credLine}Pago/Abatido agora: <strong>${formatBRL(totalApplied)}</strong> · <strong style="color:var(--primary-dark);">Resta cliente pagar: ${formatBRL(balanceDue)}</strong> (sai no Recibo 58mm com Pix)`;
       } else {
-        sumEl.innerHTML = `✅ <strong>Venda Quitada!</strong> Total: <strong>${formatBRL(total)}</strong>${credApplied > 0.01 ? ` (inclui ${formatBRL(credApplied)} de Vale-Troca)` : ''}`;
+        sumEl.innerHTML = `${credLine}✅ <strong>Venda Quitada!</strong> Total: <strong>${formatBRL(total)}</strong>`;
       }
     };
 
@@ -3187,10 +4029,16 @@
     document.getElementById('coTotal').oninput = () => recalcCheckout(true);
     document.getElementById('chkCoUseCredit').onchange = () => recalcCheckout(true);
     document.getElementById('coCreditUse').oninput = () => recalcCheckout(true);
-    document.getElementById('coMethod1').onchange = () => recalcCheckout(true);
+    document.getElementById('coMethod1').onchange = () => {
+      if (document.getElementById('coMethod1').value === 'Fiado') {
+        document.getElementById('chkCoMixed').checked = false;
+      }
+      recalcCheckout(true);
+    };
     document.getElementById('chkCoMixed').onchange = () => {
       const isMixed = document.getElementById('chkCoMixed').checked;
       if (isMixed) {
+        if (document.getElementById('coMethod1').value === 'Fiado') document.getElementById('coMethod1').value = 'Pix';
         const tot = Math.max(0, Number(document.getElementById('coTotal').value) || 0);
         const cred = document.getElementById('chkCoUseCredit').checked ? (Number(document.getElementById('coCreditUse').value) || 0) : 0;
         const half = Math.max(0, Number(((tot - cred) / 2).toFixed(2)));
@@ -3204,7 +4052,7 @@
     document.getElementById('coCashGiven').oninput = () => recalcCheckout(false);
     document.getElementById('btnCancelCo').onclick = closeModal;
 
-    document.getElementById('btnConfirmCo').onclick = async () => {
+    document.getElementById('btnConfirmCo').onclick = () => withLock('btnConfirmCo', async () => {
       const total = Number(document.getElementById('coTotal').value);
       if (isNaN(total) || total < 0 || document.getElementById('coTotal').value.trim() === '') {
         return showToast('Informe o valor total da venda.');
@@ -3221,18 +4069,24 @@
       const a1 = m1 === 'Fiado' ? 0 : Math.max(0, Number(document.getElementById('coAmt1').value) || 0);
       const a2 = isMixed ? Math.max(0, Number(document.getElementById('coAmt2').value) || 0) : 0;
 
+      const finalTotal = Number(total.toFixed(2));
+      const sumApplied = Number((credUsed + a1 + a2).toFixed(2));
+      if (sumApplied > finalTotal + 0.02) {
+        return showToast(`A soma dos pagamentos (${formatBRL(sumApplied)}) passa do total (${formatBRL(finalTotal)}).`);
+      }
+
       const payments = [];
       if (a1 > 0.01) payments.push({ method: m1, amount: Number(a1.toFixed(2)) });
       if (a2 > 0.01) payments.push({ method: m2, amount: Number(a2.toFixed(2)) });
 
-      const finalTotal = Number(total.toFixed(2));
-      const paidTotal = Math.min(finalTotal, Number((credUsed + a1 + a2).toFixed(2)));
+      const paidTotal = Math.min(finalTotal, sumApplied);
       const balanceDue = Math.max(0, Number((finalTotal - paidTotal).toFixed(2)));
       const openRec = document.getElementById('chkCoOpenRec58').checked;
+      const wasTempDirect = Boolean(order.isTempDirectSale);
 
-      // Se era venda direta temporária, registra o número do pedido
-      if (order.isTempDirectSale) {
+      if (wasTempDirect) {
         delete order.isTempDirectSale;
+        order.code = formatOrderCode(Number(state.settings.nextOrderNumber) || 1);
         state.settings.nextOrderNumber = (Number(state.settings.nextOrderNumber) || 1) + 1;
         await dbPut('settings', state.settings);
         state.orders.unshift(order);
@@ -3254,7 +4108,6 @@
       order.updatedAt = Date.now();
       await dbPut('orders', order);
 
-      // Atualiza peças para Vendido e calcula breakdown por categoria
       const catBreakdown = {};
       for (const it of (order.items || []).filter((x) => !x.returned)) {
         const cat = it.category || 'Roupas';
@@ -3264,9 +4117,12 @@
 
         const stItem = state.items.find((x) => x.id === it.itemId);
         if (stItem) {
-          stItem.status = 'Vendido'; stItem.reservedFor = ''; stItem.orderId = order.id;
-          stItem.soldAt = Date.now(); stItem.updatedAt = Date.now();
-          await dbPut('items', stItem);
+          if (wasTempDirect) {
+            await consumeStockUnit(stItem, 'Vendido', order);
+          } else if (stItem.status === 'Reservado' && stItem.orderId === order.id) {
+            stItem.status = 'Vendido'; stItem.reservedFor = ''; stItem.soldAt = Date.now(); stItem.updatedAt = Date.now();
+            await dbPut('items', stItem);
+          }
         }
       }
 
@@ -3279,7 +4135,6 @@
         return { cost: t.totalCost, piecesCount: t.count, categoryBreakdown: catBreakdown };
       };
 
-      // Lança cada parcela paga (suporta pagamento misto)
       for (let i = 0; i < payments.length; i++) {
         const p = payments[i];
         const m = attachMeta();
@@ -3294,11 +4149,18 @@
         state.transactions.unshift(tx);
       }
 
-      // Lança abatimento de Vale-Troca / Crédito
       if (credUsed > 0.01) {
         if (cli) {
           cli.credit = Math.max(0, Number(((Number(cli.credit) || 0) - credUsed).toFixed(2)));
           await dbPut('clients', cli);
+          await logCreditMovement({
+            clientId: cli.id,
+            type: 'uso_pedido',
+            delta: -credUsed,
+            balanceAfter: cli.credit,
+            description: `Abatido no Pedido ${order.code}`,
+            refId: order.id
+          });
         }
         const m = attachMeta();
         const txCred = {
@@ -3312,7 +4174,6 @@
         state.transactions.unshift(txCred);
       }
 
-      // Lança saldo pendente / Fiado
       if (balanceDue > 0.01) {
         if (cli) {
           cli.debt = Number(((Number(cli.debt) || 0) + balanceDue).toFixed(2));
@@ -3337,7 +4198,7 @@
       if (state.currentView === 'finance') renderFinanceView();
       showToast(`Venda ${order.code} registrada (${formatBRL(finalTotal)})!`);
       if (openRec) openReceipt58Modal(order);
-    };
+    });
   }
 
   // Troca / Devolução com geração automática de Vale-Troca (Crédito na loja)
@@ -3345,8 +4206,11 @@
     const activeItems = (order.items || []).filter((it) => !it.returned);
     if (activeItems.length === 0) return showToast('Todos os itens deste pedido já foram devolvidos.');
 
+    const t = getOrderTotals(order);
+    const hasOpenDebt = t.balanceDue > 0.01;
+
     const clientOpts = `<option value="">— Selecionar ou criar cliente abaixo —</option>` +
-      state.clients
+      [...state.clients]
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
         .map((c) => `<option value="${escapeHtml(c.id)}" ${order.clientId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
         .join('');
@@ -3354,13 +4218,13 @@
     openModal(`
       <h3 style="margin:0 0 6px;">🔄 Troca / Devolução — ${escapeHtml(order.code)}</h3>
       <p class="list-sub" style="margin:0 0 10px;">
-        Selecione a(s) peça(s) devolvida(s). Elas voltam automaticamente para <strong>Disponível</strong> no estoque.
+        Selecione a(s) peça(s) devolvida(s). Elas voltam para <strong>Disponível</strong> no estoque e o total do pedido/recibo será recalculado.
       </p>
 
-      <div id="retItemsBox" style="max-height:28vh; overflow-y:auto; border:1px solid var(--border); border-radius:10px; padding:4px 8px; margin-bottom:10px;">
+      <div id="retItemsBox" style="max-height:26vh; overflow-y:auto; border:1px solid var(--border); border-radius:10px; padding:4px 8px; margin-bottom:10px;">
         ${activeItems.map((it) => `
           <label class="pick-row">
-            <input type="checkbox" value="${escapeHtml(it.itemId)}" data-ret-price="${Number(it.price) || 0}" checked />
+            <input type="checkbox" value="${escapeHtml(it.lineId || it.itemId)}" data-ret-price="${Number(it.price) || 0}" checked />
             <div style="min-width:0; flex:1;">
               <div style="font-weight:700; font-size:0.85rem;">${escapeHtml(it.code)} · ${escapeHtml(it.name)}</div>
               <div class="list-sub">Tam ${escapeHtml(it.size)}</div>
@@ -3374,7 +4238,8 @@
         <div class="form-group full">
           <label for="retAction">Destino do valor devolvido</label>
           <select id="retAction">
-            <option value="credit">🎟️ Gerar Vale-Troca (Crédito na ficha da cliente)</option>
+            ${hasOpenDebt ? `<option value="abate_debt" selected>📉 Abater do saldo em aberto / Fiado (falta ${formatBRL(t.balanceDue)})</option>` : ''}
+            <option value="credit" ${!hasOpenDebt ? 'selected' : ''}>🎟️ Gerar Vale-Troca (Crédito na ficha da cliente)</option>
             <option value="refund">💵 Devolver dinheiro / Pix (lançar saída no Caixa)</option>
           </select>
         </div>
@@ -3387,7 +4252,7 @@
           <input id="retNewClientName" type="text" value="${!order.clientId ? escapeHtml(order.clientName || '') : ''}" placeholder="Nome da cliente" />
         </div>
         <div class="form-group full">
-          <label for="retAmount">Valor do Vale-Troca / Estorno (R$)</label>
+          <label for="retAmount">Valor da devolução (R$)</label>
           <input id="retAmount" type="number" step="0.50" min="0" value="0.00" />
         </div>
       </div>
@@ -3403,10 +4268,11 @@
       document.querySelectorAll('#retItemsBox input[type="checkbox"]:checked').forEach((cb) => {
         sum += Number(cb.dataset.retPrice) || 0;
       });
-      document.getElementById('retAmount').value = sum.toFixed(2);
+      document.getElementById('retAmount').value = Math.min(t.total, sum).toFixed(2);
     };
     const syncRetAction = () => {
-      const isCredit = document.getElementById('retAction').value === 'credit';
+      const act = document.getElementById('retAction').value;
+      const isCredit = act === 'credit';
       document.getElementById('retClientGroup').classList.toggle('hidden', !isCredit);
       document.getElementById('retNewClientWrap').classList.toggle('hidden', !isCredit || Boolean(document.getElementById('retClientSel').value));
     };
@@ -3418,9 +4284,9 @@
     document.getElementById('retClientSel').onchange = syncRetAction;
     document.getElementById('btnCancelRet').onclick = closeModal;
 
-    document.getElementById('btnConfirmRet').onclick = async () => {
-      const checkedIds = Array.from(document.querySelectorAll('#retItemsBox input[type="checkbox"]:checked')).map((c) => c.value);
-      if (checkedIds.length === 0) return showToast('Selecione pelo menos uma peça para devolver.');
+    document.getElementById('btnConfirmRet').onclick = () => withLock('btnConfirmRet', async () => {
+      const checkedKeys = Array.from(document.querySelectorAll('#retItemsBox input[type="checkbox"]:checked')).map((c) => c.value);
+      if (checkedKeys.length === 0) return showToast('Selecione pelo menos uma peça para devolver.');
       const retVal = Math.max(0, Number(document.getElementById('retAmount').value) || 0);
       const action = document.getElementById('retAction').value;
 
@@ -3440,31 +4306,61 @@
         }
       }
 
-      // Marca itens como devolvidos no pedido e retorna ao Estoque como Disponível
       const returnedCodes = [];
       for (const it of (order.items || [])) {
-        if (checkedIds.includes(it.itemId) && !it.returned) {
+        const key = it.lineId || it.itemId;
+        if (checkedKeys.includes(key) && !it.returned) {
           it.returned = true;
           returnedCodes.push(it.code);
           const stItem = state.items.find((x) => x.id === it.itemId);
-          if (stItem) {
-            stItem.status = 'Disponível'; stItem.reservedFor = ''; stItem.orderId = ''; stItem.updatedAt = Date.now();
-            await dbPut('items', stItem);
-          }
+          if (stItem) await releaseStockUnit(stItem);
         }
       }
-      order.updatedAt = Date.now();
-      await dbPut('orders', order);
 
-      if (action === 'credit' && targetClient) {
+      // Atualiza o total do pedido para refletir a devolução no card e no Recibo 58mm
+      const newOrderTotal = Math.max(0, Number((t.total - retVal).toFixed(2)));
+      order.finalAmountOverride = newOrderTotal;
+
+      if (action === 'abate_debt') {
+        const abatedDebt = Math.min(t.balanceDue, retVal);
+        const leftoverCredit = Math.max(0, Number((retVal - abatedDebt).toFixed(2)));
+        order.paidAmount = Math.min(newOrderTotal, t.paidAmount);
+        if (order.clientId) {
+          const cli = state.clients.find((c) => c.id === order.clientId);
+          if (cli) {
+            cli.debt = Math.max(0, Number(((Number(cli.debt) || 0) - abatedDebt).toFixed(2)));
+            if (leftoverCredit > 0.01) {
+              cli.credit = Number(((Number(cli.credit) || 0) + leftoverCredit).toFixed(2));
+              await logCreditMovement({ clientId: cli.id, type: 'entrada_troca', delta: leftoverCredit, balanceAfter: cli.credit, description: `Sobra de troca — Pedido ${order.code}`, refId: order.id });
+            }
+            cli.updatedAt = Date.now();
+            await dbPut('clients', cli);
+          }
+        }
+        order.updatedAt = Date.now();
+        await dbPut('orders', order);
+        await markChanged();
+        closeModal();
+        renderOrdersView();
+        showToast(leftoverCredit > 0.01
+          ? `Abatido ${formatBRL(abatedDebt)} do Fiado + ${formatBRL(leftoverCredit)} em Vale-Troca!`
+          : `Devolvido e abatido ${formatBRL(abatedDebt)} do Fiado!`);
+      } else if (action === 'credit' && targetClient) {
+        order.paidAmount = Math.min(newOrderTotal, t.paidAmount);
+        order.updatedAt = Date.now();
+        await dbPut('orders', order);
         targetClient.credit = Number(((Number(targetClient.credit) || 0) + retVal).toFixed(2));
         targetClient.updatedAt = Date.now();
         await dbPut('clients', targetClient);
+        await logCreditMovement({ clientId: targetClient.id, type: 'entrada_troca', delta: retVal, balanceAfter: targetClient.credit, description: `Vale-Troca — Pedido ${order.code} (${returnedCodes.join(', ')})`, refId: order.id });
         await markChanged();
         closeModal();
         renderOrdersView();
         showToast(`Devolvido! Vale-Troca de ${formatBRL(retVal)} salvo para ${targetClient.name}.`);
       } else {
+        order.paidAmount = Math.min(newOrderTotal, Math.max(0, Number((t.paidAmount - retVal).toFixed(2))));
+        order.updatedAt = Date.now();
+        await dbPut('orders', order);
         if (retVal > 0.01) {
           const tx = {
             id: uid(), type: 'despesa', date: todayISO(), createdAt: Date.now(),
@@ -3479,15 +4375,15 @@
         await markChanged();
         closeModal();
         renderOrdersView();
-        showToast(`Devolução registrada e peça(s) liberada(s) no estoque!`);
+        showToast('Devolução e estorno registrados!');
       }
-    };
+    });
   }
 
   function openCreateOrderModal(preselectItemIds = []) {
     const availItems = state.items.filter((i) => i.status === 'Disponível').sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     const clientOpts = `<option value="">— Digitar nome rápido abaixo —</option>` +
-      state.clients.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
+      [...state.clients].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
         .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}${c.phone ? ` (${escapeHtml(c.phone)})` : ''}</option>`).join('');
     const selectedIds = new Set(preselectItemIds);
 
@@ -3584,12 +4480,29 @@
 
   function openReceiveOrderBalanceModal(order) {
     const t = getOrderTotals(order);
+    const cli = order.clientId ? state.clients.find((c) => c.id === order.clientId) : null;
+    const availCredit = cli ? Math.max(0, Number(cli.credit) || 0) : 0;
+
     openModal(`
       <h3 style="margin:0 0 6px;">💵 Receber Restante — ${escapeHtml(order.code)}</h3>
-      <p class="list-sub" style="margin:0 0 12px;"><strong>${escapeHtml(order.clientName)}</strong> · Falta: <strong style="color:var(--primary-dark);">${formatBRL(t.balanceDue)}</strong></p>
+      <p class="list-sub" style="margin:0 0 12px;">
+        <strong>${escapeHtml(order.clientName)}</strong> · Falta: <strong style="color:var(--primary-dark);">${formatBRL(t.balanceDue)}</strong>
+        ${availCredit > 0.01 ? `<br />🎟️ Crédito disponível na ficha: <strong style="color:var(--purple);">${formatBRL(availCredit)}</strong>` : ''}
+      </p>
       <div class="form-grid">
-        <div class="form-group"><label for="recOrdAmt">Valor recebido (R$) *</label><input id="recOrdAmt" type="number" step="0.50" min="0.01" max="${t.balanceDue.toFixed(2)}" value="${t.balanceDue.toFixed(2)}" /></div>
-        <div class="form-group"><label for="recOrdMethod">Forma de pagamento</label><select id="recOrdMethod"><option value="Pix">Pix</option><option value="Dinheiro">Dinheiro</option><option value="Cartão">Cartão</option></select></div>
+        <div class="form-group">
+          <label for="recOrdMethod">Forma de pagamento</label>
+          <select id="recOrdMethod">
+            ${availCredit > 0.01 ? `<option value="Crédito">🎟️ Abater do Crédito (${formatBRL(availCredit)})</option>` : ''}
+            <option value="Pix" ${availCredit <= 0.01 ? 'selected' : ''}>Pix</option>
+            <option value="Dinheiro">Dinheiro</option>
+            <option value="Cartão">Cartão</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="recOrdAmt">Valor recebido / abatido (R$) *</label>
+          <input id="recOrdAmt" type="number" step="0.50" min="0.01" max="${t.balanceDue.toFixed(2)}" value="${(availCredit > 0.01 ? Math.min(availCredit, t.balanceDue) : t.balanceDue).toFixed(2)}" />
+        </div>
       </div>
       <label class="checkbox-row"><input id="chkRecOrdOpen58" type="checkbox" checked /><span>🧾 Abrir Recibo 58mm atualizado</span></label>
       <div style="display:flex; gap:8px; margin-top:8px;">
@@ -3597,12 +4510,62 @@
         <button id="btnConfirmRecOrd" type="button" class="btn btn-sage" style="flex:1;">Registrar</button>
       </div>
     `);
+
+    document.getElementById('recOrdMethod').onchange = (e) => {
+      const amtEl = document.getElementById('recOrdAmt');
+      if (e.target.value === 'Crédito') {
+        const cap = Math.min(availCredit, t.balanceDue);
+        amtEl.max = cap.toFixed(2);
+        amtEl.value = cap.toFixed(2);
+      } else {
+        amtEl.max = t.balanceDue.toFixed(2);
+        amtEl.value = t.balanceDue.toFixed(2);
+      }
+    };
+
     document.getElementById('btnCancelRecOrd').onclick = closeModal;
-    document.getElementById('btnConfirmRecOrd').onclick = async () => {
+    document.getElementById('btnConfirmRecOrd').onclick = () => withLock('btnConfirmRecOrd', async () => {
       const paid = Number(document.getElementById('recOrdAmt').value);
       if (!paid || paid <= 0) return showToast('Informe um valor válido.');
       const method = document.getElementById('recOrdMethod').value;
       const openRec = document.getElementById('chkRecOrdOpen58').checked;
+
+      if (method === 'Crédito') {
+        if (!cli || availCredit <= 0.01) return showToast('Cliente sem crédito disponível.');
+        const applied = Math.min(availCredit, t.balanceDue, Number(paid.toFixed(2)));
+        order.creditUsed = Number(((Number(order.creditUsed) || 0) + applied).toFixed(2));
+        order.paidAmount = Number((t.paidAmount + applied).toFixed(2));
+        order.updatedAt = Date.now();
+        await dbPut('orders', order);
+
+        cli.credit = Math.max(0, Number((availCredit - applied).toFixed(2)));
+        cli.debt = Math.max(0, Number(((Number(cli.debt) || 0) - applied).toFixed(2)));
+        cli.updatedAt = Date.now();
+        await dbPut('clients', cli);
+
+        await logCreditMovement({
+          clientId: cli.id,
+          type: 'uso_pedido',
+          delta: -applied,
+          balanceAfter: cli.credit,
+          description: `Abatido no restante do Pedido ${order.code}`,
+          refId: order.id
+        });
+
+        const tx = {
+          id: uid(), type: 'credito_usado', date: todayISO(), createdAt: Date.now(),
+          amount: applied, paymentMethod: 'Crédito', clientId: cli.id, clientName: cli.name,
+          orderId: order.id, itemCode: order.code, piecesCount: 0,
+          description: `Abatimento de Crédito — Pedido ${order.code}`
+        };
+        await dbPut('transactions', tx);
+        state.transactions.unshift(tx);
+        await markChanged(); closeModal(); renderOrdersView();
+        showToast(`Abatido ${formatBRL(applied)} do crédito da cliente!`);
+        if (openRec) openReceipt58Modal(order);
+        return;
+      }
+
       const applied = Math.min(t.balanceDue, Number(paid.toFixed(2)));
       order.paidAmount = Number((t.paidAmount + applied).toFixed(2));
       order.payments = Array.isArray(order.payments) ? order.payments : [];
@@ -3611,9 +4574,9 @@
       order.updatedAt = Date.now();
       await dbPut('orders', order);
 
-      if (order.clientId) {
-        const cli = state.clients.find((c) => c.id === order.clientId);
-        if (cli) { cli.debt = Math.max(0, Number(((Number(cli.debt) || 0) - applied).toFixed(2))); await dbPut('clients', cli); }
+      if (cli) {
+        cli.debt = Math.max(0, Number(((Number(cli.debt) || 0) - applied).toFixed(2)));
+        await dbPut('clients', cli);
       }
       const tx = {
         id: uid(), type: 'recebimento_fiado', date: todayISO(), createdAt: Date.now(),
@@ -3623,7 +4586,7 @@
       await dbPut('transactions', tx); state.transactions.unshift(tx);
       await markChanged(); closeModal(); renderOrdersView(); showToast(`Recebido ${formatBRL(applied)}!`);
       if (openRec) openReceipt58Modal(order);
-    };
+    });
   }
 
   // =========================================================================
@@ -3636,48 +4599,66 @@
     document.getElementById('clientsKpis').innerHTML = `
       <div class="kpi-card"><div class="kpi-val">${state.clients.length}</div><div class="kpi-lbl">Clientes</div></div>
       <div class="kpi-card"><div class="kpi-val ${totalDebt > 0 ? 'danger' : 'sage'}">${formatBRL(totalDebt)}</div><div class="kpi-lbl">Fiado em aberto</div></div>
-      <div class="kpi-card"><div class="kpi-val blue">${formatBRL(totalCredit)}</div><div class="kpi-lbl">Vale-Troca / Créd.</div></div>
+      <div class="kpi-card"><div class="kpi-val blue">${formatBRL(totalCredit)}</div><div class="kpi-lbl">Crédito acumulado</div></div>
     `;
 
     const q = state.clientSearch.trim().toLowerCase();
-    const list = state.clients
+    const list = [...state.clients]
       .filter((c) => !q || (c.name || '').toLowerCase().includes(q) || (c.phone || '').toLowerCase().includes(q))
       .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'));
 
     const listEl = document.getElementById('clientsList');
     if (list.length === 0) {
-      listEl.innerHTML = `<div class="empty-state card"><div style="font-size:2.2rem;">👥</div><h3>Nenhuma cliente cadastrada</h3><p>Toque em <strong>+ Cliente</strong> no topo para acompanhar compras, fiado e vale-troca.</p></div>`;
+      listEl.innerHTML = `<div class="empty-state card"><div style="font-size:2.2rem;">👥</div><h3>Nenhuma cliente cadastrada</h3><p>Toque em <strong>+ Cliente</strong> no topo para acompanhar compras na loja, roupas compradas da cliente, fiado e crédito acumulado.</p></div>`;
       return;
     }
 
     listEl.innerHTML = list.map((c) => {
       const debt = Number(c.debt) || 0;
       const credit = Number(c.credit) || 0;
-      const clientSales = state.transactions.filter((t) => (t.type === 'venda' || t.type === 'credito_usado') && t.clientId === c.id);
-      const boughtSum = clientSales.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+      const clientOrders = state.orders.filter((o) => o.clientId === c.id);
+      const clientPurchases = state.purchases.filter((p) => p.clientId === c.id);
+      const boughtSum = clientOrders.filter((o) => o.status === 'Finalizado').reduce((s, o) => s + getOrderTotals(o).total, 0);
+      const soldToStoreSum = clientPurchases.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+
       return `
         <div class="item-card">
           <div class="item-card-top">
             <div class="client-avatar">${escapeHtml((c.name || '?').slice(0, 2).toUpperCase())}</div>
             <div class="item-body">
               <h3 class="item-name">${escapeHtml(c.name)}</h3>
-              <div class="list-sub">${c.phone ? `📱 ${escapeHtml(c.phone)}` : 'Sem telefone'} · ${formatBRL(boughtSum)} em compras</div>
+              <div class="list-sub">
+                ${c.phone ? `📱 ${escapeHtml(c.phone)} · ` : ''}Comprou: <strong>${formatBRL(boughtSum)}</strong>${soldToStoreSum > 0.01 ? ` · Vendeu p/ loja: <strong>${formatBRL(soldToStoreSum)}</strong>` : ''}
+              </div>
               <div class="item-meta">
                 ${debt > 0.01 ? `<span class="status-pill out">Deve ${formatBRL(debt)}</span>` : '<span class="status-pill ok">Em dia</span>'}
-                ${credit > 0.01 ? `<span class="status-pill aud">🎟️ Vale-Troca ${formatBRL(credit)}</span>` : ''}
+                ${credit > 0.01 ? `<span class="status-pill aud">🎟️ Crédito ${formatBRL(credit)}</span>` : ''}
+                ${clientPurchases.length > 0 ? `<span class="status-pill blue">🤝 ${clientPurchases.length} entrega(s)</span>` : ''}
               </div>
               ${c.notes ? `<div class="item-note">${escapeHtml(c.notes)}</div>` : ''}
             </div>
           </div>
           <div class="item-actions">
-            ${debt > 0.01 ? `<button type="button" class="btn btn-blue btn-xs" data-pay-debt="${escapeHtml(c.id)}">💵 Receber Fiado</button>` : ''}
-            ${c.phone ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(buildWhatsUrl(c.phone))}" target="_blank" rel="noopener">💬 Whats</a>` : ''}
-            <button type="button" class="btn btn-secondary btn-xs" data-edit-client="${escapeHtml(c.id)}">✏️ Editar / Vale</button>
+            <button type="button" class="btn btn-primary btn-xs" data-hist-client="${escapeHtml(c.id)}">👤 Histórico</button>
+            <button type="button" class="btn btn-blue btn-xs" data-buy-client="${escapeHtml(c.id)}">🤝 Comprar Peça</button>
+            ${credit > 0.01 ? `<button type="button" class="btn btn-secondary btn-xs" data-credrec-client="${escapeHtml(c.id)}">🧾 Crédito</button>` : ''}
+            ${debt > 0.01 ? `<button type="button" class="btn btn-sage btn-xs" data-pay-debt="${escapeHtml(c.id)}">💵 Fiado</button>` : ''}
+            ${c.phone ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(buildWhatsUrl(c.phone))}" target="_blank" rel="noopener">💬</a>` : ''}
+            <button type="button" class="btn btn-secondary btn-xs" data-edit-client="${escapeHtml(c.id)}">✏️</button>
           </div>
         </div>
       `;
     }).join('');
 
+    listEl.querySelectorAll('[data-hist-client]').forEach((btn) => {
+      btn.onclick = () => { const c = state.clients.find((x) => x.id === btn.dataset.histClient); if (c) openClientHistoryModal(c, 'orders'); };
+    });
+    listEl.querySelectorAll('[data-buy-client]').forEach((btn) => {
+      btn.onclick = () => { const c = state.clients.find((x) => x.id === btn.dataset.buyClient); if (c) openClientPurchaseModal(c); };
+    });
+    listEl.querySelectorAll('[data-credrec-client]').forEach((btn) => {
+      btn.onclick = () => { const c = state.clients.find((x) => x.id === btn.dataset.credrecClient); if (c) openCreditReceipt58Modal(c); };
+    });
     listEl.querySelectorAll('[data-edit-client]').forEach((btn) => {
       btn.onclick = () => { const c = state.clients.find((x) => x.id === btn.dataset.editClient); if (c) openClientModal(c); };
     });
@@ -3686,7 +4667,280 @@
     });
   }
 
-  function openClientModal(existing = null) {
+  // Modal de Compra de Roupas/Produtos diretamente na ficha da Cliente
+  function openClientPurchaseModal(client) {
+    const fresh = state.clients.find((c) => c.id === client.id) || client;
+    const curCredit = Math.max(0, Number(fresh.credit) || 0);
+
+    openModal(`
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+        <div>
+          <h3 style="margin:0;">🤝 Comprar Roupas de Cliente</h3>
+          <div class="list-sub"><strong>${escapeHtml(fresh.name)}</strong> · Crédito atual: <strong>${formatBRL(curCredit)}</strong></div>
+        </div>
+        <button id="btnCloseCliBuy" type="button" class="btn btn-secondary btn-xs">✕</button>
+      </div>
+
+      <button id="btnJumpLaunchFromClient" type="button" class="btn btn-secondary btn-sm btn-block" style="margin-bottom:12px;">
+        📸 Ou lançar peça com foto no Estoque (já vinculada a ${escapeHtml(fresh.name)})
+      </button>
+
+      <div class="list-sub" style="margin-bottom:8px;"><strong>Registro rápido / Lote de peças:</strong></div>
+      <div class="form-grid">
+        <div class="form-group full">
+          <label for="cbDesc">Peça(s) / Descrição do lote *</label>
+          <input id="cbDesc" type="text" placeholder="Ex: Lote 5 blusas + 2 calças jeans / Vestido M..." autofocus />
+        </div>
+        <div class="form-group">
+          <label for="cbAmount">Valor pago à cliente (R$) *</label>
+          <input id="cbAmount" type="number" step="0.50" min="0.01" placeholder="0,00" class="price-big-input" />
+        </div>
+        <div class="form-group">
+          <label for="cbQty">Qtd de peças</label>
+          <input id="cbQty" type="number" min="1" step="1" value="1" />
+        </div>
+        <div class="form-group full">
+          <label for="cbSettlement">Como acertar com a cliente?</label>
+          <select id="cbSettlement">
+            <option value="credito" selected>🎟️ Gerar Crédito na loja (acumula na ficha dela)</option>
+            <option value="pix">📲 Pago no Pix</option>
+            <option value="dinheiro">💵 Pago em Dinheiro</option>
+            <option value="cartao">💳 Pago no Cartão</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="cbPreviewBox" class="highlight-box pink"></div>
+
+      <label class="checkbox-row hidden" id="cbExpenseRow">
+        <input id="chkCbLaunchExpense" type="checkbox" checked />
+        <span>Lançar esta compra como saída no Caixa</span>
+      </label>
+
+      <label class="checkbox-row" id="cbRecRow">
+        <input id="chkCbOpenCreditRec" type="checkbox" checked />
+        <span>🧾 Abrir Recibo de Crédito 58mm ao confirmar</span>
+      </label>
+
+      <div style="display:flex; gap:8px; margin-top:10px;">
+        <button id="btnCancelCb" type="button" class="btn btn-secondary" style="flex:1;">Cancelar</button>
+        <button id="btnConfirmCb" type="button" class="btn btn-primary" style="flex:1.5;">Confirmar Compra</button>
+      </div>
+    `);
+
+    const syncPreview = () => {
+      const amt = Math.max(0, Number(document.getElementById('cbAmount').value) || 0);
+      const sett = document.getElementById('cbSettlement').value;
+      const isCred = sett === 'credito';
+      document.getElementById('cbExpenseRow').classList.toggle('hidden', isCred);
+      document.getElementById('cbRecRow').classList.toggle('hidden', !isCred);
+      const box = document.getElementById('cbPreviewBox');
+      if (isCred) {
+        const nextCredit = Number((curCredit + amt).toFixed(2));
+        box.innerHTML = `🎟️ Crédito atual: <strong>${formatBRL(curCredit)}</strong> + <strong>${formatBRL(amt)}</strong> = <strong>Novo saldo: ${formatBRL(nextCredit)}</strong>`;
+      } else {
+        box.innerHTML = `💵 Compra paga diretamente à cliente no valor de <strong>${formatBRL(amt)}</strong> (não altera o saldo de crédito).`;
+      }
+    };
+
+    syncPreview();
+    document.getElementById('cbAmount').oninput = syncPreview;
+    document.getElementById('cbSettlement').onchange = syncPreview;
+    document.getElementById('btnCloseCliBuy').onclick = closeModal;
+    document.getElementById('btnCancelCb').onclick = closeModal;
+
+    document.getElementById('btnJumpLaunchFromClient').onclick = () => {
+      closeModal();
+      switchView('launch');
+      const chk = document.getElementById('chkLaunchFromClient');
+      if (chk) chk.checked = true;
+      populateLaunchClientSelect(fresh.id);
+      document.getElementById('launchName').focus();
+      showToast(`Lançamento vinculado à cliente ${fresh.name}!`);
+    };
+
+    document.getElementById('btnConfirmCb').onclick = () => withLock('btnConfirmCb', async () => {
+      const desc = document.getElementById('cbDesc').value.trim();
+      const amt = Number(document.getElementById('cbAmount').value);
+      const qty = Math.max(1, Math.floor(Number(document.getElementById('cbQty').value) || 1));
+      const settlement = document.getElementById('cbSettlement').value;
+      const launchExpense = document.getElementById('chkCbLaunchExpense').checked;
+      const openCreditRec = settlement === 'credito' && document.getElementById('chkCbOpenCreditRec').checked;
+
+      if (!desc) return showToast('Descreva a(s) peça(s) comprada(s).');
+      if (!amt || amt <= 0) return showToast('Informe o valor pago à cliente.');
+
+      const purchase = await registerClientPurchaseRecord({
+        client: fresh,
+        description: desc,
+        qty,
+        amount: amt,
+        settlement,
+        launchExpense
+      });
+
+      closeModal();
+      if (state.currentView === 'clients') renderClientsView();
+      if (state.currentView === 'finance') renderFinanceView();
+      showToast(settlement === 'credito'
+        ? `+${formatBRL(amt)} em crédito para ${fresh.name}!`
+        : `Compra de ${formatBRL(amt)} registrada!`);
+      if (openCreditRec) openCreditReceipt58Modal(fresh, purchase);
+    });
+  }
+
+  function openClientHistoryModal(client, activeTab = 'orders') {
+    const fresh = state.clients.find((c) => c.id === client.id) || client;
+    const orders = state.orders
+      .filter((o) => o.clientId === fresh.id)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const purchases = state.purchases
+      .filter((p) => p.clientId === fresh.id)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const creditLogs = state.creditLogs
+      .filter((lg) => lg.clientId === fresh.id)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+    const totalBought = orders.filter((o) => o.status === 'Finalizado').reduce((s, o) => s + getOrderTotals(o).total, 0);
+    const totalSoldToStore = purchases.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const debt = Number(fresh.debt) || 0;
+    const credit = Number(fresh.credit) || 0;
+
+    const settLabels = { credito: '🎟️ Crédito', pix: '📲 Pix', dinheiro: '💵 Dinheiro', cartao: '💳 Cartão' };
+
+    openModal(`
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0;">👤 ${escapeHtml(fresh.name)}</h3>
+          <div class="list-sub">${fresh.phone ? `📱 ${escapeHtml(fresh.phone)}` : 'Sem telefone'}</div>
+        </div>
+        <button id="btnCloseCliHist" type="button" class="btn btn-secondary btn-xs">✕</button>
+      </div>
+
+      <div class="kpi-grid-2" style="margin-bottom:10px;">
+        <div class="kpi-card"><div class="kpi-val blue">${formatBRL(totalBought)}</div><div class="kpi-lbl">Comprou na loja (${orders.length})</div></div>
+        <div class="kpi-card"><div class="kpi-val">${formatBRL(totalSoldToStore)}</div><div class="kpi-lbl">Roupas da cliente (${purchases.length})</div></div>
+        <div class="kpi-card"><div class="kpi-val ${debt > 0.01 ? 'danger' : 'sage'}">${formatBRL(debt)}</div><div class="kpi-lbl">Fiado em aberto</div></div>
+        <div class="kpi-card"><div class="kpi-val" style="color:var(--purple);">${formatBRL(credit)}</div><div class="kpi-lbl">🎟️ Crédito acumulado</div></div>
+      </div>
+
+      ${fresh.notes ? `<div class="list-sub" style="margin-bottom:8px;">📝 ${escapeHtml(fresh.notes)}</div>` : ''}
+
+      <div class="subtabs" id="cliHistTabs" style="margin-bottom:8px;">
+        <button type="button" class="subtab ${activeTab === 'orders' ? 'active' : ''}" data-chtab="orders">🛍️ Compras (${orders.length})</button>
+        <button type="button" class="subtab ${activeTab === 'purchases' ? 'active' : ''}" data-chtab="purchases">🤝 Roupas Dela (${purchases.length})</button>
+        <button type="button" class="subtab ${activeTab === 'credit' ? 'active' : ''}" data-chtab="credit">🎟️ Crédito (${creditLogs.length})</button>
+      </div>
+
+      <!-- Aba 1: Compras da cliente na loja -->
+      <div id="cliHistOrders" class="${activeTab === 'orders' ? '' : 'hidden'}" style="max-height:34vh; overflow-y:auto; border-top:1px solid var(--border); margin-bottom:12px;">
+        ${orders.length === 0 ? '<div class="list-sub" style="padding:10px 0;">Nenhuma compra na loja registrada ainda.</div>' : orders.map((ord) => {
+          const t = getOrderTotals(ord);
+          const credTxt = t.creditUsed > 0.01 ? ` · 🎟️ −${formatBRL(t.creditUsed)}` : '';
+          const statusTxt = ord.status === 'Aberto' ? 'Sacola aberta' : (t.balanceDue > 0.01 ? `⏳ Falta ${formatBRL(t.balanceDue)}` : '✓ Quitado');
+          return `
+            <div class="list-row">
+              <div class="list-info">
+                <div class="list-title"><span class="order-code">${escapeHtml(ord.code)}</span> ${t.count} peça(s) · ${formatBRL(t.total)}</div>
+                <div class="list-sub">${formatDateBR(ord.createdDate)} · ${statusTxt}${credTxt}</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-xs" data-cli-rec58="${escapeHtml(ord.id)}">🧾 58mm</button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+
+      <!-- Aba 2: Roupas compradas da cliente pelo brechó -->
+      <div id="cliHistPurchases" class="${activeTab === 'purchases' ? '' : 'hidden'}" style="max-height:34vh; overflow-y:auto; border-top:1px solid var(--border); margin-bottom:12px;">
+        ${purchases.length === 0 ? '<div class="list-sub" style="padding:10px 0;">Nenhuma compra de roupa desta cliente registrada ainda.</div>' : purchases.map((p) => `
+          <div class="list-row">
+            <div class="list-info">
+              <div class="list-title">${escapeHtml(p.description)} <span class="status-pill ${p.settlement === 'credito' ? 'aud' : 'blue'}">${settLabels[p.settlement] || p.settlement}</span></div>
+              <div class="list-sub">${formatDateBR(p.date)} · ${p.qty || 1} peça(s)</div>
+            </div>
+            <div class="list-right">
+              <strong style="color:${p.settlement === 'credito' ? 'var(--purple)' : 'var(--blue-dark)'};">${formatBRL(p.amount)}</strong>
+              <button type="button" class="btn btn-danger btn-xs" data-del-purchase="${escapeHtml(p.id)}" title="Excluir e estornar">✕</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+
+      <!-- Aba 3: Extrato de Crédito -->
+      <div id="cliHistCredit" class="${activeTab === 'credit' ? '' : 'hidden'}" style="max-height:34vh; overflow-y:auto; border-top:1px solid var(--border); margin-bottom:12px;">
+        ${creditLogs.length === 0 ? `<div class="list-sub" style="padding:10px 0;">Saldo atual: <strong>${formatBRL(credit)}</strong>. Nenhuma movimentação detalhada registrada ainda.</div>` : creditLogs.map((lg) => {
+          const isPlus = lg.delta >= 0;
+          return `
+            <div class="list-row">
+              <div class="list-info">
+                <div class="list-title">${escapeHtml(lg.description)}</div>
+                <div class="list-sub">${formatDateBR(lg.date)} · Saldo após: <strong>${formatBRL(lg.balanceAfter)}</strong></div>
+              </div>
+              <strong style="color:${isPlus ? 'var(--sage-dark)' : 'var(--primary-dark)'};">${isPlus ? '+' : '−'}${formatBRL(Math.abs(lg.delta))}</strong>
+            </div>
+          `;
+        }).join('')}
+      </div>
+
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px;">
+        <button id="btnCliHistBuy" type="button" class="btn btn-primary btn-sm">🤝 Comprar Peças</button>
+        <button id="btnCliHistCredRec" type="button" class="btn btn-blue btn-sm">🧾 Recibo Crédito</button>
+        ${debt > 0.01 ? `<button id="btnCliHistPay" type="button" class="btn btn-sage btn-sm">💵 Receber Fiado</button>` : ''}
+        <button id="btnCliHistEdit" type="button" class="btn btn-secondary btn-sm" ${debt <= 0.01 ? 'style="grid-column:1/-1;"' : ''}>✏️ Editar Dados</button>
+      </div>
+    `);
+
+    document.getElementById('btnCloseCliHist').onclick = closeModal;
+    document.querySelectorAll('#cliHistTabs [data-chtab]').forEach((btn) => {
+      btn.onclick = () => openClientHistoryModal(fresh, btn.dataset.chtab);
+    });
+    document.getElementById('btnCliHistBuy').onclick = () => openClientPurchaseModal(fresh);
+    document.getElementById('btnCliHistCredRec').onclick = () => openCreditReceipt58Modal(fresh);
+    document.getElementById('btnCliHistEdit').onclick = () => openClientModal(fresh, () => openClientHistoryModal(fresh, activeTab));
+    const bPay = document.getElementById('btnCliHistPay');
+    if (bPay) bPay.onclick = () => openReceiveDebtModal(fresh);
+
+    document.querySelectorAll('[data-cli-rec58]').forEach((btn) => {
+      btn.onclick = () => { const ord = state.orders.find((o) => o.id === btn.dataset.cliRec58); if (ord) openReceipt58Modal(ord); };
+    });
+
+    document.querySelectorAll('[data-del-purchase]').forEach((btn) => {
+      btn.onclick = async () => {
+        const p = state.purchases.find((x) => x.id === btn.dataset.delPurchase);
+        if (!p) return;
+        const msgExtra = p.settlement === 'credito'
+          ? `\n\nO crédito de ${formatBRL(p.amount)} será estornado da ficha de ${fresh.name}.`
+          : (p.transactionId ? `\n\nA saída de ${formatBRL(p.amount)} também será removida do Caixa.` : '');
+        if (!confirm(`Excluir o registro "${p.description}"?${msgExtra}`)) return;
+
+        if (p.settlement === 'credito') {
+          fresh.credit = Math.max(0, Number(((Number(fresh.credit) || 0) - (Number(p.amount) || 0)).toFixed(2)));
+          fresh.updatedAt = Date.now();
+          await dbPut('clients', fresh);
+          await logCreditMovement({
+            clientId: fresh.id,
+            type: 'ajuste_manual',
+            delta: -(Number(p.amount) || 0),
+            balanceAfter: fresh.credit,
+            description: `Estorno compra excluída: ${p.description}`,
+            refId: p.id
+          });
+        }
+        if (p.transactionId) {
+          await dbDelete('transactions', p.transactionId);
+          state.transactions = state.transactions.filter((t) => t.id !== p.transactionId);
+        }
+        await dbDelete('purchases', p.id);
+        state.purchases = state.purchases.filter((x) => x.id !== p.id);
+        await markChanged();
+        if (state.currentView === 'clients') renderClientsView();
+        openClientHistoryModal(fresh, 'purchases');
+        showToast('Compra excluída e saldo ajustado.');
+      };
+    });
+  }
+
+  function openClientModal(existing = null, onSavedCallback = null) {
     const isEdit = Boolean(existing);
     openModal(`
       <h3 style="margin:0 0 12px;">${isEdit ? 'Editar Cliente' : 'Nova Cliente'}</h3>
@@ -3694,15 +4948,27 @@
         <div class="form-group full"><label for="cliName">Nome *</label><input id="cliName" type="text" value="${escapeHtml(existing ? existing.name : '')}" placeholder="Ex: Ana Paula" /></div>
         <div class="form-group full"><label for="cliPhone">WhatsApp</label><input id="cliPhone" type="tel" value="${escapeHtml(existing ? existing.phone : '')}" placeholder="51999999999" /></div>
         <div class="form-group"><label for="cliDebt">Fiado em aberto (R$)</label><input id="cliDebt" type="number" step="0.50" min="0" value="${existing ? Number(existing.debt || 0).toFixed(2) : '0.00'}" /></div>
-        <div class="form-group"><label for="cliCredit">🎟️ Vale-Troca / Crédito (R$)</label><input id="cliCredit" type="number" step="0.50" min="0" value="${existing ? Number(existing.credit || 0).toFixed(2) : '0.00'}" /></div>
+        <div class="form-group"><label for="cliCredit">🎟️ Crédito / Vale-Troca (R$)</label><input id="cliCredit" type="number" step="0.50" min="0" value="${existing ? Number(existing.credit || 0).toFixed(2) : '0.00'}" /></div>
         <div class="form-group full"><label for="cliNotes">Observações</label><input id="cliNotes" type="text" value="${escapeHtml(existing ? existing.notes : '')}" placeholder="Ex: Paga todo dia 10, veste M..." /></div>
       </div>
       <div style="display:flex; gap:8px; margin-top:10px;">
         <button id="btnCancelCli" class="btn btn-secondary" style="flex:1;">Cancelar</button>
+        ${isEdit ? '<button id="btnDelCli" class="btn btn-danger">Excluir</button>' : ''}
         <button id="btnSaveCli" class="btn btn-primary" style="flex:1;">Salvar</button>
       </div>
     `);
     document.getElementById('btnCancelCli').onclick = closeModal;
+    if (isEdit) {
+      document.getElementById('btnDelCli').onclick = async () => {
+        if (!confirm(`Excluir a cliente "${existing.name}"? Os pedidos antigos dela continuarão salvos no histórico com o nome dela.`)) return;
+        await dbDelete('clients', existing.id);
+        state.clients = state.clients.filter((c) => c.id !== existing.id);
+        for (const o of state.orders) {
+          if (o.clientId === existing.id) { o.clientId = ''; await dbPut('orders', o); }
+        }
+        await markChanged(); closeModal(); renderClientsView(); showToast('Cliente excluída.');
+      };
+    }
     document.getElementById('btnSaveCli').onclick = async () => {
       const name = document.getElementById('cliName').value.trim();
       if (!name) return showToast('Informe o nome da cliente.');
@@ -3710,13 +4976,30 @@
       const debt = Math.max(0, Number(document.getElementById('cliDebt').value) || 0);
       const credit = Math.max(0, Number(document.getElementById('cliCredit').value) || 0);
       const notes = document.getElementById('cliNotes').value.trim();
+      const prevCredit = isEdit ? (Number(existing.credit) || 0) : 0;
+
       const client = isEdit
         ? { ...existing, name, phone, debt: Number(debt.toFixed(2)), credit: Number(credit.toFixed(2)), notes, updatedAt: Date.now() }
         : { id: uid(), name, phone, debt: Number(debt.toFixed(2)), credit: Number(credit.toFixed(2)), notes, createdAt: Date.now(), updatedAt: Date.now() };
       await dbPut('clients', client);
       if (isEdit) { const idx = state.clients.findIndex((x) => x.id === client.id); if (idx >= 0) state.clients[idx] = client; }
       else state.clients.push(client);
-      await markChanged(); closeModal(); renderClientsView(); showToast('Cliente salva!');
+
+      const creditDiff = Number((client.credit - prevCredit).toFixed(2));
+      if (Math.abs(creditDiff) >= 0.01) {
+        await logCreditMovement({
+          clientId: client.id,
+          type: creditDiff > 0 ? 'entrada_manual' : 'ajuste_manual',
+          delta: creditDiff,
+          balanceAfter: client.credit,
+          description: isEdit ? 'Ajuste manual de crédito na ficha' : 'Crédito inicial cadastrado'
+        });
+      }
+
+      await markChanged(); closeModal();
+      if (state.currentView === 'clients') renderClientsView();
+      if (typeof onSavedCallback === 'function') await onSavedCallback(client);
+      showToast('Cliente salva!');
     };
   }
 
@@ -3724,7 +5007,7 @@
     const curDebt = Number(client.debt) || 0;
     openModal(`
       <h3 style="margin:0 0 6px;">💵 Receber Fiado — ${escapeHtml(client.name)}</h3>
-      <p class="list-sub" style="margin:0 0 12px;">Saldo devedor atual: <strong>${formatBRL(curDebt)}</strong></p>
+      <p class="list-sub" style="margin:0 0 12px;">Saldo devedor atual: <strong>${formatBRL(curDebt)}</strong> (abate automaticamente dos pedidos em aberto)</p>
       <div class="form-grid">
         <div class="form-group"><label for="debtPayAmt">Valor recebido (R$) *</label><input id="debtPayAmt" type="number" step="0.50" min="0.01" max="${curDebt.toFixed(2)}" value="${curDebt.toFixed(2)}" /></div>
         <div class="form-group"><label for="debtPayMethod">Forma de pagamento</label><select id="debtPayMethod"><option value="Pix">Pix</option><option value="Dinheiro">Dinheiro</option><option value="Cartão">Cartão</option></select></div>
@@ -3735,20 +5018,43 @@
       </div>
     `);
     document.getElementById('btnCancelDebt').onclick = closeModal;
-    document.getElementById('btnConfirmDebt').onclick = async () => {
+    document.getElementById('btnConfirmDebt').onclick = () => withLock('btnConfirmDebt', async () => {
       const paid = Number(document.getElementById('debtPayAmt').value);
       if (!paid || paid <= 0) return showToast('Informe um valor válido.');
       const method = document.getElementById('debtPayMethod').value;
-      client.debt = Math.max(0, Number((curDebt - paid).toFixed(2))); client.updatedAt = Date.now();
+      const appliedTotal = Number(paid.toFixed(2));
+      client.debt = Math.max(0, Number((curDebt - appliedTotal).toFixed(2)));
+      client.updatedAt = Date.now();
       await dbPut('clients', client);
+
+      let remaining = appliedTotal;
+      const pendingOrders = state.orders
+        .filter((o) => o.clientId === client.id && o.status === 'Finalizado' && getOrderTotals(o).balanceDue > 0.01)
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+      for (const ord of pendingOrders) {
+        if (remaining <= 0.01) break;
+        const ot = getOrderTotals(ord);
+        const take = Math.min(ot.balanceDue, remaining);
+        ord.paidAmount = Number((ot.paidAmount + take).toFixed(2));
+        ord.payments = Array.isArray(ord.payments) ? ord.payments : [];
+        ord.payments.push({ method, amount: Number(take.toFixed(2)) });
+        if (ord.paidAmount >= ot.total - 0.01) {
+          ord.paymentMethod = ord.payments.length > 1 ? ord.payments.map((p) => p.method).join(' + ') : method;
+        }
+        ord.updatedAt = Date.now();
+        await dbPut('orders', ord);
+        remaining = Number((remaining - take).toFixed(2));
+      }
+
       const tx = {
         id: uid(), type: 'recebimento_fiado', date: todayISO(), createdAt: Date.now(),
-        amount: Number(paid.toFixed(2)), paymentMethod: method, clientId: client.id, clientName: client.name,
+        amount: appliedTotal, paymentMethod: method, clientId: client.id, clientName: client.name,
         description: `Recebimento de fiado — ${client.name}`
       };
       await dbPut('transactions', tx); state.transactions.unshift(tx);
-      await markChanged(); closeModal(); renderClientsView(); showToast(`Recebido ${formatBRL(paid)}!`);
-    };
+      await markChanged(); closeModal(); renderClientsView(); showToast(`Recebido ${formatBRL(appliedTotal)}!`);
+    });
   }
 
   // =========================================================================
@@ -4033,6 +5339,17 @@
         btn.onclick = async () => {
           const tx = state.transactions.find((x) => x.id === btn.dataset.delTx);
           if (!tx || !confirm(`Excluir "${tx.description}" (${formatBRL(tx.amount)})?`)) return;
+          if (tx.orderId && (tx.type === 'venda' || tx.type === 'recebimento_fiado' || tx.type === 'credito_usado') && tx.paymentMethod !== 'Fiado') {
+            const ord = state.orders.find((o) => o.id === tx.orderId);
+            if (ord) {
+              ord.paidAmount = Math.max(0, Number(((Number(ord.paidAmount) || 0) - (Number(tx.amount) || 0)).toFixed(2)));
+              await dbPut('orders', ord);
+            }
+          }
+          if (tx.clientId && tx.type === 'recebimento_fiado') {
+            const cli = state.clients.find((c) => c.id === tx.clientId);
+            if (cli) { cli.debt = Number(((Number(cli.debt) || 0) + (Number(tx.amount) || 0)).toFixed(2)); await dbPut('clients', cli); }
+          }
           await dbDelete('transactions', tx.id);
           state.transactions = state.transactions.filter((x) => x.id !== tx.id);
           await markChanged(); renderFinanceView(); showToast('Lançamento removido.');
@@ -4045,6 +5362,12 @@
       document.getElementById('setCaptionFooter').value = state.settings.captionFooter || '';
       renderSettingsLogoPreview();
       renderStoragePanel();
+      const pInfo = document.getElementById('storagePersistInfo');
+      if (pInfo) {
+        pInfo.innerHTML = storagePersisted === true
+          ? '🛡️ <strong>Proteção offline ativa:</strong> este aparelho protege seus dados contra limpeza automática de cache.'
+          : '💾 <strong>Banco local IndexedDB ativo:</strong> instale na tela inicial e faça backups periódicos.';
+      }
       document.getElementById('lastBackupInfo').textContent = state.settings.lastBackupAt
         ? `Último backup: ${formatDateTime(state.settings.lastBackupAt)} · Alterações: ${state.settings.changesSinceBackup || 0}`
         : `Nenhum backup realizado ainda · Alterações: ${state.settings.changesSinceBackup || 0}`;
@@ -4093,7 +5416,7 @@
       app: 'brecho_gestao_pwa', version: APP_VERSION, lightBackup: !includePhotos,
       exportedAt: new Date().toISOString(),
       settings: state.settings, items: itemsPayload, orders: state.orders,
-      clients: state.clients, transactions: state.transactions
+      clients: state.clients, purchases: state.purchases, creditLogs: state.creditLogs, transactions: state.transactions
     };
   }
 
@@ -4144,14 +5467,33 @@
         return showToast('Arquivo de backup inválido.');
       }
       if (!confirm(`Restaurar backup com ${data.items.length} item(ns), ${(data.orders || []).length} pedido(s) e ${data.transactions.length} lançamento(s)?`)) return;
-      await dbClear('items'); await dbClear('orders'); await dbClear('clients'); await dbClear('transactions'); await dbClear('settings');
-      for (const it of data.items) await dbPut('items', it);
+
+      // Se for Backup Leve (sem fotos), oferece preservar fotos locais existentes!
+      let preservePhotosMap = null;
+      if (data.lightBackup) {
+        const localWithPhotos = state.items.filter((x) => Array.isArray(x.photos) && x.photos.length > 0);
+        if (localWithPhotos.length > 0 && confirm(`Este é um Backup Leve (sem fotos). Deseja manter as fotos já salvas neste aparelho para ${localWithPhotos.length} peça(s)?`)) {
+          preservePhotosMap = new Map(localWithPhotos.map((x) => [x.id, x.photos]));
+        }
+      }
+
+      const restoredItems = data.items.map((it) => {
+        if (preservePhotosMap && (!Array.isArray(it.photos) || it.photos.length === 0) && preservePhotosMap.has(it.id)) {
+          return { ...it, photos: preservePhotosMap.get(it.id) };
+        }
+        return it;
+      });
+
+      await dbClear('items'); await dbClear('orders'); await dbClear('clients'); await dbClear('purchases'); await dbClear('credit_logs'); await dbClear('transactions'); await dbClear('settings');
+      for (const it of restoredItems) await dbPut('items', it);
       for (const o of (data.orders || [])) await dbPut('orders', o);
       for (const c of (data.clients || [])) await dbPut('clients', c);
+      for (const p of (data.purchases || [])) await dbPut('purchases', p);
+      for (const lg of (data.creditLogs || [])) await dbPut('credit_logs', lg);
       for (const t of data.transactions) await dbPut('transactions', t);
       const merged = { ...DEFAULT_SETTINGS, ...(data.settings || {}), key: 'brecho_defaults', lastBackupAt: Date.now(), changesSinceBackup: 0 };
       await dbPut('settings', merged);
-      state.items = data.items; state.orders = data.orders || []; state.clients = data.clients || []; state.transactions = data.transactions; state.settings = merged;
+      state.items = restoredItems; state.orders = data.orders || []; state.clients = data.clients || []; state.purchases = data.purchases || []; state.creditLogs = data.creditLogs || []; state.transactions = data.transactions; state.settings = merged;
       applyTheme(state.settings.darkMode); applyBrandHeader(); switchView(state.currentView);
       showToast('Backup restaurado com sucesso!');
     } catch { showToast('Falha ao ler o arquivo de backup.'); }
@@ -4165,7 +5507,20 @@
       String((Number(t.amount) || 0).toFixed(2)).replace('.', ',')
     ]);
     downloadFile('\uFEFF' + [header, ...rows].map((r) => r.join(';')).join('\n'), `vendas-brecho-${todayISO()}.csv`, 'text/csv;charset=utf-8;');
-    showToast('Planilha (.csv) exportada!');
+    showToast('Planilha de vendas (.csv) exportada!');
+  }
+
+  function exportStockCsv() {
+    const header = ['Codigo', 'Nome', 'Categoria', 'Publico', 'Tamanho', 'Estado', 'Qtd', 'Status', 'Custo', 'Preco', 'DataCadastro'];
+    const rows = state.items.map((it) => [
+      it.code || '', String(it.name || '').replace(/;/g, ','), it.category || '', it.audience || '',
+      it.size || '', it.condition || '', String(Math.max(1, Number(it.qty) || 1)), it.status || '',
+      String((Number(it.cost) || 0).toFixed(2)).replace('.', ','),
+      String((Number(it.price) || 0).toFixed(2)).replace('.', ','),
+      it.createdDate || ''
+    ]);
+    downloadFile('\uFEFF' + [header, ...rows].map((r) => r.join(';')).join('\n'), `estoque-brecho-${todayISO()}.csv`, 'text/csv;charset=utf-8;');
+    showToast('Planilha de estoque (.csv) exportada!');
   }
 
   // =========================================================================
@@ -4211,19 +5566,34 @@
       }
     });
     document.getElementById('btnOpenInAppCamera').onclick = () => openInAppCameraModal('environment');
+    document.getElementById('chkLaunchFromClient').onchange = () => { populateLaunchClientSelect(); updateLaunchClientBuyUI(); };
+    document.getElementById('launchSourceClientId').onchange = updateLaunchClientBuyUI;
+    document.getElementById('launchBuySettlement').onchange = updateLaunchClientBuyUI;
+    document.getElementById('launchCost').addEventListener('input', updateLaunchClientBuyUI);
+    document.getElementById('launchQty').addEventListener('input', updateLaunchClientBuyUI);
+    document.getElementById('btnLaunchQuickAddClient').onclick = () => {
+      openClientModal(null, (created) => {
+        document.getElementById('chkLaunchFromClient').checked = true;
+        populateLaunchClientSelect(created.id);
+      });
+    };
+    document.getElementById('btnLaunchClientCreditRec').onclick = () => {
+      const cli = state.clients.find((c) => c.id === document.getElementById('launchSourceClientId').value);
+      if (cli) openCreditReceipt58Modal(cli);
+    };
     document.getElementById('launchGalleryInput').onchange = async (e) => { await handleLaunchPhotoFiles(e.target.files); e.target.value = ''; };
-    document.getElementById('btnLaunchShareAndStock').onclick = async () => {
+    document.getElementById('btnLaunchShareAndStock').onclick = () => withLock('btnLaunchShareAndStock', async () => {
       const caption = document.getElementById('launchCaptionPreview').value.trim();
       const saved = await saveLaunchedItemToStock(caption);
       if (!saved) return;
       clearLaunchForm(true); renderLaunchView(); await shareItemToNetworks(saved, caption);
-    };
-    document.getElementById('btnLaunchOnlyStock').onclick = async () => {
+    });
+    document.getElementById('btnLaunchOnlyStock').onclick = () => withLock('btnLaunchOnlyStock', async () => {
       const caption = document.getElementById('launchCaptionPreview').value.trim();
       const saved = await saveLaunchedItemToStock(caption);
       if (!saved) return;
       clearLaunchForm(true); renderLaunchView(); showToast(`${saved.code} salvo no estoque!`);
-    };
+    });
     document.getElementById('btnLaunchClear').onclick = () => { clearLaunchForm(false); showToast('Campos limpos.'); };
 
     // Etiquetas, Catálogo & Bazar
@@ -4322,6 +5692,7 @@
       const f = e.target.files[0]; e.target.value = ''; if (f) await importBackupJson(f);
     };
     document.getElementById('btnExportCsvSales').onclick = exportSalesCsv;
+    document.getElementById('btnExportCsvStock').onclick = exportStockCsv;
 
     document.getElementById('btnForceUpdateApp').onclick = async () => {
       if (!confirm('Atualizar arquivos do app sem apagar seus dados salvos?')) return;
@@ -4335,10 +5706,11 @@
 
   async function init() {
     await openDB();
-    const [items, orders, clients, transactions, settingsList] = await Promise.all([
-      dbGetAll('items'), dbGetAll('orders'), dbGetAll('clients'), dbGetAll('transactions'), dbGetAll('settings')
+    await requestPersistentStorage();
+    const [items, orders, clients, purchases, creditLogs, transactions, settingsList] = await Promise.all([
+      dbGetAll('items'), dbGetAll('orders'), dbGetAll('clients'), dbGetAll('purchases'), dbGetAll('credit_logs'), dbGetAll('transactions'), dbGetAll('settings')
     ]);
-    state.items = items; state.orders = orders; state.clients = clients; state.transactions = transactions;
+    state.items = items; state.orders = orders; state.clients = clients; state.purchases = purchases; state.creditLogs = creditLogs; state.transactions = transactions;
     const saved = settingsList.find((s) => s.key === 'brecho_defaults');
     if (saved) state.settings = { ...DEFAULT_SETTINGS, ...saved };
     applyTheme(state.settings.darkMode);

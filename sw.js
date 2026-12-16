@@ -1,8 +1,8 @@
-const CACHE_NAME = 'brecho-pwa-v3.0';
+const CACHE_NAME = 'brecho-pwa-v3.3';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './app.js?v=3.0',
+  './app.js?v=3.3',
   './manifest.json'
 ];
 

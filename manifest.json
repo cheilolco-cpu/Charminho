@@ -1,7 +1,7 @@
 {
   "name": "Brechó Charminho — Gestão Completa & PDV",
   "short_name": "Charminho",
-  "description": "Lançamento com câmera integrada, etiquetas QR Code, leitor PDV, catálogo filtrado, bazar, trocas/vale-troca, pagamento misto, recibo 58mm e caixa completo.",
+  "description": "Gestão completa de brechó: câmera integrada, etiquetas QR Code, leitor PDV, compra de roupas de clientes com crédito, recibo de crédito e venda 58mm, catálogo, bazar e caixa.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
